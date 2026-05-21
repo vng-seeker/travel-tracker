@@ -16,7 +16,7 @@ from ..config import settings
 logger = logging.getLogger(__name__)
 
 _client: anthropic.AsyncAnthropic | None = None
-_ollama_client: httpx.AsyncClient | None = None
+_http_client: httpx.AsyncClient | None = None
 
 MAX_IMAGE_DIMENSION = 1024
 MAX_RETRIES = 4
@@ -24,6 +24,7 @@ RETRY_BASE_DELAY = 2.0
 
 OLLAMA_VISION_TIMEOUT = 300.0
 OLLAMA_TEXT_TIMEOUT = 300.0
+LLAMACPP_TEXT_TIMEOUT = 300.0
 
 
 # ── Clients ───────────────────────────────────────────────
@@ -35,11 +36,12 @@ def _get_anthropic_client() -> anthropic.AsyncAnthropic:
     return _client
 
 
-def _get_ollama_client() -> httpx.AsyncClient:
-    global _ollama_client
-    if _ollama_client is None:
-        _ollama_client = httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_TEXT_TIMEOUT))
-    return _ollama_client
+def _get_http_client() -> httpx.AsyncClient:
+    """Shared httpx client for local providers (Ollama, llama.cpp)."""
+    global _http_client
+    if _http_client is None:
+        _http_client = httpx.AsyncClient(timeout=httpx.Timeout(OLLAMA_TEXT_TIMEOUT))
+    return _http_client
 
 
 # ── Image utils ───────────────────────────────────────────
@@ -140,7 +142,7 @@ def _extract_ollama_response(data: dict) -> str:
 
 
 async def _ollama_vision(image_data: str, prompt: str) -> str:
-    client = _get_ollama_client()
+    client = _get_http_client()
     url = f"{settings.ollama_base_url}/api/chat"
     body = {
         "model": settings.ollama_model,
@@ -158,7 +160,7 @@ async def _ollama_vision(image_data: str, prompt: str) -> str:
 
 
 async def _ollama_text(prompt: str) -> str:
-    client = _get_ollama_client()
+    client = _get_http_client()
     url = f"{settings.ollama_base_url}/api/chat"
     body = {
         "model": settings.ollama_model,
@@ -169,6 +171,48 @@ async def _ollama_text(prompt: str) -> str:
     resp = await client.post(url, json=body, timeout=OLLAMA_TEXT_TIMEOUT)
     resp.raise_for_status()
     return _extract_ollama_response(resp.json())
+
+
+# ── llama.cpp calls (OpenAI-compatible /v1/chat/completions) ─
+
+
+async def _llamacpp_text(prompt: str, max_tokens: int = 800) -> str:
+    client = _get_http_client()
+    url = f"{settings.llamacpp_base_url}/v1/chat/completions"
+    body = {
+        "model": settings.llamacpp_model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.6,
+        "top_p": 0.95,
+        "max_tokens": max_tokens,
+        "stream": False,
+        # Qwen3 thinks by default and would burn the whole token budget on
+        # reasoning_content, leaving content empty. Disable it for structured JSON output.
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    resp = await client.post(url, json=body, timeout=LLAMACPP_TEXT_TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+    # _extract_json also strips any stray <think> blocks as a safety net.
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+# ── Text provider dispatch ───────────────────────────────
+
+
+async def _generate_text(prompt: str, max_tokens: int = 800) -> str:
+    """Route a text-only generation to the configured provider."""
+    provider = settings.ai_provider
+    if provider == "ollama":
+        return await _ollama_text(prompt)
+    if provider == "llamacpp":
+        return await _llamacpp_text(prompt, max_tokens=max_tokens)
+    return await _anthropic_text(prompt, max_tokens=max_tokens)
+
+
+def _text_provider_needs_key() -> bool:
+    """Only the cloud (Anthropic) text provider requires an API key."""
+    return settings.ai_provider not in ("ollama", "llamacpp")
 
 
 # ── Prompt builders ──────────────────────────────────────
@@ -224,30 +268,52 @@ Exemple de réponse :
 {{"description": "Le soleil se couche sur la baie, peignant les montagnes d'or et de pourpre. Les bateaux traditionnels glissent silencieusement sur les eaux émeraude.", "category": "paysage", "location_guess": "Baie d'Ha Long"}}"""
 
 
-def _build_summary_prompt(day_date: str, descriptions: str, ctx: TripContext) -> str:
+def _build_summary_prompt(day_date: str, descriptions: str, ctx: TripContext, places: str | None = None) -> str:
     lang = _lang_instruction(ctx)
     trip_hint = _build_trip_hint(ctx)
+    places_line = f"\nLieux visités ce jour, d'après le GPS des photos : {places}." if places else ""
 
-    return f"""Tu es un écrivain de voyage talentueux. À partir des descriptions de photos prises le {day_date} pendant un voyage en/au {ctx.country}, rédige un résumé de la journée.{trip_hint}
+    return f"""Tu es un écrivain de voyage talentueux. À partir des descriptions de photos prises le {day_date} pendant un voyage en/au {ctx.country}, rédige un résumé de la journée.{trip_hint}{places_line}
 
-Photos de la journée :
+Photos de la journée (le lieu GPS de chaque photo est indiqué entre crochets) :
 {descriptions}
+
+Consignes :
+- Situe le récit grâce aux lieux indiqués ; n'invente JAMAIS de lieu qui ne figure pas ci-dessus.
 
 Réponds UNIQUEMENT avec un objet JSON valide :
 - "summary": un récit de voyage captivant de 3-5 phrases {lang}, racontant la journée comme dans un carnet de voyage. Mentionne les voyageurs par leur prénom quand c'est pertinent.
 - "highlights": les 2-3 moments forts de la journée, séparés par des virgules"""
 
 
-def _build_album_prompt(count: int, ctx: TripContext, photos_info: str) -> str:
+def _build_album_prompt(count: int, ctx: TripContext, photos_info: str, per_day_target: dict | None = None, instructions: str | None = None) -> str:
     lang = _lang_instruction(ctx)
     trip_hint = _build_trip_hint(ctx)
 
-    return f"""Tu es un directeur artistique spécialisé dans les albums de voyage. Tu dois sélectionner les {count} photos les plus emblématiques d'un voyage en/au {ctx.country} pour créer un album photo mémorable.{trip_hint}
+    instr_block = ""
+    if instructions:
+        instr_block = f"""
+
+CONSIGNE DE L'UTILISATEUR — PRIORITÉ ABSOLUE, à respecter scrupuleusement :
+« {instructions} »
+Le champ "personnes:" de chaque photo indique qui y figure. Ne sélectionne que des photos conformes à cette consigne ; en cas de doute, écarte la photo."""
+
+    target_block = ""
+    if per_day_target:
+        targets = ", ".join(f"{day}: {n}" for day, n in per_day_target.items())
+        target_block = f"""
+
+RÉPARTITION IMPOSÉE — l'album doit raconter TOUT le voyage, pas seulement le début.
+Sélectionne précisément ce nombre de photos pour chaque jour (objectif par jour) :
+{targets}
+Choisis, pour chaque jour, les meilleures photos de ce jour-là. Si un jour n'apparaît pas ci-dessus, n'en prends aucune. Tu peux regrouper 1 ou 2 jours consécutifs uniquement s'ils se ressemblent vraiment beaucoup."""
+
+    return f"""Tu es un directeur artistique spécialisé dans les albums de voyage. Tu dois sélectionner {count} photos pour créer un album mémorable d'un voyage en/au {ctx.country}, qui se présente comme un récit du voyage du début à la fin.{trip_hint}{instr_block}{target_block}
 
 Critères de sélection (par ordre de priorité) :
-1. Diversité : varier les catégories (paysage, nourriture, portrait, monument...), les lieux et les jours
-2. Impact visuel : privilégier les photos avec des descriptions évocatrices
-3. Couverture temporelle : représenter différents moments du voyage
+1. Couverture de tout le voyage : respecter la répartition par jour ci-dessus, ne PAS te concentrer sur les premiers jours
+2. Diversité : varier les catégories (paysage, nourriture, portrait, monument...) et les lieux
+3. Impact visuel : privilégier les photos avec des descriptions évocatrices
 4. Lieux iconiques : inclure les endroits emblématiques reconnus
 5. Moments humains : inclure des photos avec les voyageurs pour personnaliser l'album
 
@@ -255,15 +321,15 @@ Voici les photos disponibles :
 {photos_info}
 
 Réponds UNIQUEMENT avec un objet JSON valide :
-- "selected_ids": liste de {count} IDs de photos sélectionnées, dans l'ordre chronologique
+- "selected_ids": liste de {count} IDs de photos sélectionnées, STRICTEMENT dans l'ordre chronologique (du premier au dernier jour, sans retour en arrière)
 - "album_title": un titre poétique pour l'album {lang} (ex: "Vietnam, entre terre et mer")
 - "album_description": 2-3 phrases résumant l'esprit du voyage, {lang}"""
 
 
-# ── Public API (dispatch by provider) ────────────────────
-
-def _is_ollama() -> bool:
-    return settings.ai_provider == "ollama"
+# ── Public API ───────────────────────────────────────────
+# Vision (analyze_photo) always goes through Anthropic — local providers
+# (Ollama, llama.cpp text server) have no vision. Text generation
+# (summaries, album selection) follows settings.ai_provider.
 
 
 async def analyze_photo(
@@ -274,19 +340,15 @@ async def analyze_photo(
         ctx = TripContext()
     fallback = {"description": "", "category": "autre", "location_guess": None}
 
-    if not _is_ollama() and not settings.anthropic_api_key:
-        fallback["description"] = "Analyse IA non disponible (clé API manquante)"
+    if not settings.anthropic_api_key:
+        fallback["description"] = "Analyse vision non disponible (clé Anthropic manquante)"
         return fallback
 
     image_data, media_type = _image_to_base64(file_path)
     prompt = _build_photo_prompt(ctx)
 
     try:
-        if _is_ollama():
-            raw = await _ollama_vision(image_data, prompt)
-        else:
-            raw = await _anthropic_vision(image_data, media_type, prompt)
-
+        raw = await _anthropic_vision(image_data, media_type, prompt)
         return _extract_json(raw)
 
     except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -301,10 +363,6 @@ async def analyze_photo(
         logger.error("Anthropic API error: %s", e)
         fallback["description"] = "Erreur API Anthropic"
         return fallback
-    except httpx.HTTPStatusError as e:
-        logger.error("Ollama HTTP error: %s", e)
-        fallback["description"] = "Erreur Ollama"
-        return fallback
     except Exception as e:
         logger.error("Unexpected analysis error: %s", e)
         fallback["description"] = "Erreur d'analyse"
@@ -315,24 +373,33 @@ async def generate_day_summary(
     day_date: str,
     descriptions: list[str],
     ctx: TripContext | None = None,
+    locations: list[str | None] | None = None,
 ) -> dict:
     if ctx is None:
         ctx = TripContext()
     fallback = {"summary": "", "highlights": ""}
 
-    if not _is_ollama() and not settings.anthropic_api_key:
+    if _text_provider_needs_key() and not settings.anthropic_api_key:
         fallback["summary"] = "Résumé IA non disponible (clé API manquante)"
         return fallback
 
-    numbered = "\n".join(f"{i+1}. {d}" for i, d in enumerate(descriptions))
-    prompt = _build_summary_prompt(day_date, numbered, ctx)
+    # Prefix each description with its GPS-derived location so the model can
+    # anchor the narrative geographically instead of guessing.
+    places = None
+    if locations:
+        lines = []
+        for i, d in enumerate(descriptions):
+            loc = locations[i] if i < len(locations) else None
+            lines.append(f"{i+1}. [{loc}] {d}" if loc else f"{i+1}. {d}")
+        numbered = "\n".join(lines)
+        distinct = list(dict.fromkeys(loc for loc in locations if loc))
+        places = ", ".join(distinct) if distinct else None
+    else:
+        numbered = "\n".join(f"{i+1}. {d}" for i, d in enumerate(descriptions))
+    prompt = _build_summary_prompt(day_date, numbered, ctx, places=places)
 
     try:
-        if _is_ollama():
-            raw = await _ollama_text(prompt)
-        else:
-            raw = await _anthropic_text(prompt)
-
+        raw = await _generate_text(prompt, max_tokens=800)
         return _extract_json(raw)
 
     except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -353,6 +420,8 @@ async def generate_album_selection(
     count: int,
     photos_info: list[dict],
     ctx: TripContext | None = None,
+    per_day_target: dict | None = None,
+    instructions: str | None = None,
 ) -> dict:
     if ctx is None:
         ctx = TripContext()
@@ -363,7 +432,7 @@ async def generate_album_selection(
         "album_description": "",
     }
 
-    if not _is_ollama() and not settings.anthropic_api_key:
+    if _text_provider_needs_key() and not settings.anthropic_api_key:
         fallback["album_description"] = "Sélection IA non disponible (clé API manquante)."
         return fallback
 
@@ -376,19 +445,17 @@ async def generate_album_selection(
             parts.append(f"catégorie:{p['category']}")
         if p.get("location_name"):
             parts.append(f"lieu:{p['location_name']}")
+        if p.get("people"):
+            parts.append(f"personnes:{', '.join(p['people'])}")
         if p.get("ai_description"):
-            parts.append(f"description:{p['ai_description'][:150]}")
+            parts.append(f"description:{p['ai_description'][:110]}")
         lines.append(" | ".join(parts))
 
     photos_text = "\n".join(lines)
-    prompt = _build_album_prompt(count, ctx, photos_text)
+    prompt = _build_album_prompt(count, ctx, photos_text, per_day_target, instructions)
 
     try:
-        if _is_ollama():
-            raw = await _ollama_text(prompt)
-        else:
-            raw = await _anthropic_text(prompt, max_tokens=1000)
-
+        raw = await _generate_text(prompt, max_tokens=1000)
         result = _extract_json(raw)
         valid_ids = {p["id"] for p in photos_info}
         result["selected_ids"] = [i for i in result.get("selected_ids", []) if i in valid_ids]

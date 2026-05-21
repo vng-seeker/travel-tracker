@@ -157,12 +157,14 @@ class FaceGroupOut(BaseModel):
 
 class AlbumGenerateRequest(BaseModel):
     count: int
+    instructions: str | None = None
 
 
 class AlbumOut(BaseModel):
     album_title: str
     album_description: str
     photos: list[PhotoOut]
+    filter_summary: str | None = None
 
 
 class AlbumSaveRequest(BaseModel):
@@ -195,6 +197,8 @@ class AppSettingsOut(BaseModel):
     ai_provider: str
     ollama_base_url: str
     ollama_model: str
+    llamacpp_base_url: str
+    llamacpp_model: str
     claude_model: str
 
 
@@ -202,3 +206,5 @@ class AppSettingsUpdate(BaseModel):
     ai_provider: str | None = None
     ollama_base_url: str | None = None
     ollama_model: str | None = None
+    llamacpp_base_url: str | None = None
+    llamacpp_model: str | None = None

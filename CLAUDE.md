@@ -1,0 +1,68 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+Travel Tracker: a self-hosted, multi-trip photo journal. Photos are uploaded per-trip, placed on a map via EXIF GPS or AI geocoding, analyzed by a vision LLM (description + category + location guess), and grouped by detected faces. The UI is in French; AI prompts and most user-facing strings are French by default (trip `language` field can override the AI output language).
+
+## Running
+
+Everything runs through Docker Compose. There is no separate local dev tooling expected.
+
+```bash
+cp .env.example .env          # set ANTHROPIC_API_KEY, optionally AI_PROVIDER/OLLAMA_*
+docker compose up -d --build  # frontend :5173, backend :8000
+```
+
+- Frontend dev server (Vite, HMR) and backend (uvicorn) both run inside containers; edits hot-reload.
+- Backend creates tables and runs an ad-hoc SQLite migration on startup (`_run_migration` in `main.py`) — no Alembic. Schema changes to existing tables must be added there as `ALTER TABLE ... ADD COLUMN` guards.
+- Data (SQLite DB, photos, thumbnails, face crops) and the InsightFace model live in Docker named volumes (`photo_data`, `face_models`). `docker compose down -v` wipes everything.
+
+There is no test suite, linter config, or CI in this repo. Frontend type-checking: `cd frontend && npm run build` (runs `tsc -b`).
+
+## Architecture
+
+### Backend (`backend/app/`) — FastAPI + SQLAlchemy 2.0 + SQLite
+
+- `main.py` — all HTTP routes (no router split). Endpoints are scoped by trip: `/api/trips/{trip_id}/...`. Mounts `/photos`, `/thumbnails`, `/face_crops` as static dirs.
+- `models.py` — `Trip` → (`Photo`, `DaySummary`, `Person`, `SavedAlbum`); `Photo` → `Face`; `Face` → `Person` (nullable, `SET NULL`). Face embeddings stored as raw `LargeBinary`.
+- `config.py` — `settings` singleton (pydantic-settings, env-driven). `ai_provider` / `ollama_*` are **mutable at runtime** via `PATCH /api/settings`, so they are not pure config.
+- `services/` — `ai_analyzer` (LLM), `face_detection` (InsightFace), `geocoding` (Nominatim), `exif`, `photos` (save + thumbnail).
+
+**Photo processing is async and queued.** Upload (`POST .../photos/upload`) only saves the file + EXIF + reverse-geocode, sets `processing_status="pending"`, and enqueues the photo id on a module-level `asyncio.Queue`. A single background worker (`_photo_processing_worker`, started in the `startup` hook) drains it one photo at a time: AI analysis → forward-geocode the location guess if no GPS → face detection. On startup, photos still `pending`/`processing` are re-queued. The frontend polls `GET .../photos/processing-status` every 3s to reflect progress.
+
+- `?skip_ai=true` on upload = "local mode": saves the photo and runs **local** face detection but no LLM calls. `POST .../photos/analyze-pending` later queues those photos for AI.
+- `processing_status` values: `pending` → `processing` → `done` / `error`.
+
+### AI layer (`services/ai_analyzer.py`)
+
+- Dual provider, dispatched by `settings.ai_provider`: **Anthropic** (`AsyncAnthropic`, model in `settings.claude_model`) or **Ollama** (native `/api/chat`, `think:false`, vision via `images`).
+- Three operations: `analyze_photo` (vision), `generate_day_summary`, `generate_album_selection`. Each builds a French prompt enriched with `TripContext` (country, travel_style, free-text `ai_context`, known `people` with roles, output language).
+- **Every function is failure-tolerant**: on timeout/parse/API error it returns a fallback dict instead of raising, so the worker never crashes on a bad photo. `_extract_json` strips `<think>` blocks and markdown fences before parsing — keep responses JSON-only.
+- Images are downscaled to ≤1024px and re-encoded JPEG q85 before sending.
+
+### Face recognition (`services/face_detection.py`)
+
+- InsightFace `buffalo_l`, CPU only, lazy-loaded singleton (first call downloads the model into the `face_models` volume — slow).
+- `detect_faces` returns bbox + embedding + saved crop. `find_matching_person` matches a new embedding against known people's embeddings using cosine similarity vs `settings.face_similarity_threshold` (0.4). `cluster_faces` greedily groups *unidentified* faces for the "name these people" UI (`/faces/unidentified`).
+- Naming a person and assigning faces to them feeds future auto-tagging (matched on subsequent uploads) and enriches the AI `TripContext`.
+
+### Geocoding (`services/geocoding.py`)
+
+Uses public OSM Nominatim (no key). `reverse_geocode` (GPS→name), `forward_geocode` (AI location guess→GPS), `geocode_country` (trip creation → map center+zoom). Respect Nominatim usage limits; the `User-Agent` header is required.
+
+### Frontend (`frontend/src/`) — React 18 + Vite + TypeScript + Tailwind + Leaflet
+
+- `App.tsx` is the hub: holds nearly all state and owns the **upload queue** and **processing-status polling**. Two-screen model — no router: no trip selected → `TripDashboard`; trip selected → tabbed views (`map`, `timeline`, `album`, `people`, `upload`, `settings`) switched by the `view` state.
+- The upload queue lives in `App` (with `useRef` mirrors of state) so it survives tab switches and uploads serially. New photos are optimistically pushed into `photos`; polling later refreshes them once AI fills in description/category/coords.
+- `api/client.ts` — axios with `baseURL: "/"`. In dev, Vite proxies `/api`, `/photos`, `/thumbnails`, `/face_crops` to `http://backend:8000` (see `vite.config.ts`); no `VITE_API_BASE_URL` is actually used by the client.
+- `types/index.ts` — shared types; `ViewMode` enumerates the tabs.
+- Tailwind theme defines brand colors `vietnam-red`/`vietnam-gold` and an `album` serif font used by the album presentation view.
+
+## Conventions
+
+- User-facing strings, error `detail`s, and AI prompts are French. Match that when adding endpoints or UI.
+- Adding a column to an existing table requires a guard in `_run_migration`; `Base.metadata.create_all` only creates missing tables, it won't alter existing ones.
+- When changing AI output shape, update both the prompt (must stay JSON-only) and the fallback dict so the worker stays crash-proof.
+- The `._*` files in the repo (e.g. `frontend/._node_modules`) are macOS AppleDouble junk — ignore them.

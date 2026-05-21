@@ -51,6 +51,27 @@ const KENBURNS_VARIANTS = [
   "kb-pan-up",
 ] as const;
 
+// Show the whole photo (object-contain) over a blurred fill of the same image,
+// so nothing is cropped. The Ken Burns motion stays on the blurred fill only.
+function FramedImage({ filename, kb, alt = "" }: { filename: string; kb: string; alt?: string }) {
+  const src = `/photos/${filename}`;
+  return (
+    <div className="absolute inset-0 overflow-hidden bg-black">
+      <img
+        src={src}
+        aria-hidden
+        alt=""
+        className={`absolute inset-0 w-full h-full object-cover blur-2xl scale-110 opacity-40 ${kb}`}
+      />
+      <img
+        src={src}
+        alt={alt}
+        className="absolute inset-0 w-full h-full object-contain"
+      />
+    </div>
+  );
+}
+
 interface Props {
   photos: Photo[];
   title: string;
@@ -153,11 +174,7 @@ export default function AlbumPresentation({
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             {photos[0] && (
               <div className="absolute inset-0">
-                <img
-                  src={`/photos/${photos[0].filename}`}
-                  className={`w-full h-full object-cover ${kb}`}
-                  alt=""
-                />
+                <FramedImage filename={photos[0].filename} kb={kb} />
                 <div className="absolute inset-0 bg-black/60" />
               </div>
             )}
@@ -183,11 +200,7 @@ export default function AlbumPresentation({
         {/* ── PHOTO ── */}
         {slide.type === "photo" && slide.photo && (
           <div className="absolute inset-0">
-            <img
-              src={`/photos/${slide.photo.filename}`}
-              className={`w-full h-full object-cover ${kb}`}
-              alt={slide.photo.original_name}
-            />
+            <FramedImage filename={slide.photo.filename} kb={kb} alt={slide.photo.original_name} />
             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/5 to-black/20 pointer-events-none" />
 
             <div className="absolute bottom-0 left-0 right-0 p-8 md:p-12 lg:p-16 pres-text-reveal">

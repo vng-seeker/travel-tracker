@@ -265,6 +265,7 @@ interface Props {
 
 export default function Album({ tripId, totalPhotos, onPhotoClick }: Props) {
   const [count, setCount] = useState(() => Math.min(20, Math.max(1, totalPhotos)));
+  const [instructions, setInstructions] = useState("");
   const [album, setAlbum] = useState<AlbumType | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -386,12 +387,14 @@ export default function Album({ tripId, totalPhotos, onPhotoClick }: Props) {
     try {
       const { data } = await api.post<AlbumType>(
         `/api/trips/${tripId}/album/generate`,
-        { count }
+        { count, instructions: instructions.trim() || null }
       );
       setAlbum(data);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Failed to generate album:", err);
-      setError("Erreur lors de la génération de l'album");
+      setError(
+        err?.response?.data?.detail || "Erreur lors de la génération de l'album"
+      );
     } finally {
       setLoading(false);
     }
@@ -461,6 +464,22 @@ export default function Album({ tripId, totalPhotos, onPhotoClick }: Props) {
                 <span className="text-xs text-stone-400">sur {totalPhotos}</span>
               </div>
 
+              <div className="w-full">
+                <label className="text-sm font-medium text-stone-600">
+                  Consignes <span className="font-normal text-stone-400">(optionnel)</span>
+                </label>
+                <textarea
+                  value={instructions}
+                  onChange={(e) => setInstructions(e.target.value)}
+                  rows={2}
+                  placeholder={'Ex : « uniquement des photos où Linh est présente, ou des paysages ; sans Mamie Coco »'}
+                  className="mt-1.5 w-full p-2.5 border border-stone-200 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-stone-400/30 resize-none"
+                />
+                <p className="mt-1 text-xs text-stone-400">
+                  Filtrage fiable par personnes (visages reconnus) et catégories ; le reste est confié à l'IA.
+                </p>
+              </div>
+
               <button
                 onClick={handleGenerate}
                 disabled={loading}
@@ -476,6 +495,11 @@ export default function Album({ tripId, totalPhotos, onPhotoClick }: Props) {
                 {loading ? "Création..." : album ? "Regénérer" : "Créer l'album"}
               </button>
             </div>
+            {album?.filter_summary && (
+              <p className="text-xs text-stone-500 mt-3">
+                <span className="font-medium">Filtre appliqué :</span> {album.filter_summary}
+              </p>
+            )}
             {error && <p className="text-sm text-red-500 mt-3">{error}</p>}
           </div>
         </div>

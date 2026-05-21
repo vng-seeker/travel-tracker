@@ -1,6 +1,7 @@
 import asyncio
 import logging
-from datetime import date
+from collections import OrderedDict, defaultdict
+from datetime import date, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, status
@@ -197,34 +198,58 @@ async def health():
 
 # ── Settings ─────────────────────────────────────────────
 
-@app.get("/api/settings", response_model=AppSettingsOut)
-async def get_settings():
+def _settings_out() -> AppSettingsOut:
     return AppSettingsOut(
         ai_provider=settings.ai_provider,
         ollama_base_url=settings.ollama_base_url,
         ollama_model=settings.ollama_model,
+        llamacpp_base_url=settings.llamacpp_base_url,
+        llamacpp_model=settings.llamacpp_model,
         claude_model=settings.claude_model,
     )
+
+
+@app.get("/api/settings", response_model=AppSettingsOut)
+async def get_settings():
+    return _settings_out()
 
 
 @app.patch("/api/settings", response_model=AppSettingsOut)
 async def update_settings(payload: AppSettingsUpdate):
     if payload.ai_provider is not None:
-        if payload.ai_provider not in ("anthropic", "ollama"):
-            raise HTTPException(status_code=400, detail="ai_provider doit être 'anthropic' ou 'ollama'")
+        if payload.ai_provider not in ("anthropic", "ollama", "llamacpp"):
+            raise HTTPException(status_code=400, detail="ai_provider doit être 'anthropic', 'ollama' ou 'llamacpp'")
         settings.ai_provider = payload.ai_provider
     if payload.ollama_base_url is not None:
         settings.ollama_base_url = payload.ollama_base_url.rstrip("/")
     if payload.ollama_model is not None:
         settings.ollama_model = payload.ollama_model
-    logger.info("Settings updated: provider=%s, ollama_url=%s, ollama_model=%s",
-                settings.ai_provider, settings.ollama_base_url, settings.ollama_model)
-    return AppSettingsOut(
-        ai_provider=settings.ai_provider,
-        ollama_base_url=settings.ollama_base_url,
-        ollama_model=settings.ollama_model,
-        claude_model=settings.claude_model,
-    )
+    if payload.llamacpp_base_url is not None:
+        settings.llamacpp_base_url = payload.llamacpp_base_url.rstrip("/")
+    if payload.llamacpp_model is not None:
+        settings.llamacpp_model = payload.llamacpp_model
+    logger.info("Settings updated: provider=%s, ollama=%s, llamacpp=%s",
+                settings.ai_provider, settings.ollama_base_url, settings.llamacpp_base_url)
+    return _settings_out()
+
+
+@app.get("/api/settings/llamacpp-status")
+async def check_llamacpp_status():
+    """Check if the llama.cpp server is reachable; report loaded model + vision capability."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(f"{settings.llamacpp_base_url}/props")
+            resp.raise_for_status()
+            data = resp.json()
+            modalities = data.get("modalities", {})
+            return {
+                "status": "connected",
+                "model_path": data.get("model_path", ""),
+                "vision": bool(modalities.get("vision", False)),
+            }
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
 
 
 @app.get("/api/settings/ollama-status")
@@ -598,22 +623,33 @@ async def generate_summary(trip_id: int, request: GenerateSummaryRequest, db: Se
     if not photos:
         raise HTTPException(status_code=404, detail="Aucune photo pour cette date")
 
-    descriptions = [p.ai_description for p in photos if p.ai_description]
-    if not descriptions:
+    pairs = [(p.location_name, p.ai_description) for p in photos if p.ai_description]
+    if not pairs:
         raise HTTPException(status_code=400, detail="Aucune description disponible")
+    descriptions = [d for _, d in pairs]
+    locations = [loc for loc, _ in pairs]
 
     ctx = _build_trip_context(trip, db)
-    result = await generate_day_summary(str(request.day), descriptions, ctx=ctx)
+    result = await generate_day_summary(str(request.day), descriptions, ctx=ctx, locations=locations)
+
+    # The model occasionally returns these as a JSON list; coerce to a string for storage.
+    def _as_text(v) -> str:
+        if isinstance(v, list):
+            return ", ".join(str(x) for x in v)
+        return v or "" if isinstance(v, str) else (str(v) if v else "")
+
+    ai_summary = _as_text(result.get("summary"))
+    highlights = _as_text(result.get("highlights"))
 
     existing = db.query(DaySummary).filter(DaySummary.trip_id == trip_id, DaySummary.day == request.day).first()
     if existing:
-        existing.ai_summary = result.get("summary", "")
-        existing.highlights = result.get("highlights", "")
+        existing.ai_summary = ai_summary
+        existing.highlights = highlights
         db.commit()
         db.refresh(existing)
         return DaySummaryOut.model_validate(existing)
 
-    summary = DaySummary(trip_id=trip_id, day=request.day, ai_summary=result.get("summary", ""), highlights=result.get("highlights", ""))
+    summary = DaySummary(trip_id=trip_id, day=request.day, ai_summary=ai_summary, highlights=highlights)
     db.add(summary)
     db.commit()
     db.refresh(summary)
@@ -657,6 +693,113 @@ async def get_stats(trip_id: int, db: Session = Depends(get_db)):
 
 # ── Album ────────────────────────────────────────────────
 
+import re as _re
+import unicodedata as _ud
+
+ALBUM_CATEGORIES = (
+    "paysage", "nourriture", "temple", "rue", "plage", "marche", "transport",
+    "nature", "ville", "portrait", "monument", "activite", "hotel", "autre",
+)
+_NEG_CUES = ("sans", "pas de", "pas la", "pas le", "ne pas", "aucun", "exclu",
+             "sauf", "evite", "without", " no ", "non ", "retire", "enleve")
+
+
+def _norm_txt(s: str) -> str:
+    s = _ud.normalize("NFD", (s or "").lower()).replace("đ", "d")
+    return "".join(c for c in s if _ud.category(c) != "Mn")
+
+
+def _parse_album_instructions(text: str, people: list) -> tuple[set, set, set]:
+    """Extract structured filters from the free-text instruction.
+
+    Returns (included_people, excluded_people, included_categories) as name/category
+    sets. A person is 'excluded' when a negation cue precedes its mention, else
+    'included'. Anything the parser can't structure is still passed to the LLM.
+    """
+    t = _norm_txt(text)
+    inc_p, exc_p, inc_c = set(), set(), set()
+    for p in people:
+        aliases = {_norm_txt(p.name)}
+        for tok in _re.findall(r"[a-z]{4,}", _norm_txt(p.name)):
+            if tok not in ("notre", "guide"):
+                aliases.add(tok)
+        pos = None
+        for a in aliases:
+            m = _re.search(r"\b" + _re.escape(a) + r"\b", t)
+            if m and (pos is None or m.start() < pos):
+                pos = m.start()
+        if pos is None:
+            continue
+        window = t[max(0, pos - 40):pos]
+        (exc_p if any(c in window for c in _NEG_CUES) else inc_p).add(p.name)
+    # category words, tolerating a trailing plural "s" (paysages, portraits, …)
+    cat_aliases = {
+        "nourriture": ("nourriture", "repas", "plat", "manger", "cuisine", "gastronomie"),
+        "marche": ("marche", "marché"),
+        "activite": ("activite", "activité"),
+    }
+    for cat in ALBUM_CATEGORIES:
+        for alias in cat_aliases.get(cat, (cat,)):
+            if _re.search(r"\b" + _norm_txt(alias) + r"s?\b", t):
+                inc_c.add(cat)
+                break
+    return inc_p, exc_p, inc_c
+
+
+def _even_sample(items: list, k: int) -> list:
+    """Pick k items evenly spaced across a (chronological) list."""
+    if k <= 0 or not items:
+        return []
+    if k >= len(items):
+        return list(items)
+    step = len(items) / k
+    return [items[min(len(items) - 1, int(i * step + step / 2))] for i in range(k)]
+
+
+def _allocate_album_quota(by_day: "OrderedDict", count: int) -> "OrderedDict":
+    """Spread `count` album slots across the trip's days.
+
+    - fewer slots than days  -> keep `count` days spread evenly across the span;
+    - more slots than days   -> 1 photo per day, remainder round-robin (busiest
+      days first), capped by what each day actually has.
+    Returns an OrderedDict {day: nb_photos} in chronological order.
+    """
+    days = list(by_day.keys())
+    avail = {d: len(by_day[d]) for d in days}
+    total = sum(avail.values())
+    count = max(1, min(count, total))
+    n = len(days)
+
+    if count <= n:
+        idxs = [round(i * (n - 1) / (count - 1)) if count > 1 else 0 for i in range(count)]
+        seen: list[int] = []
+        for x in idxs:
+            if x not in seen:
+                seen.append(x)
+        j = 0
+        while len(seen) < count:          # resolve rounding collisions
+            if j not in seen:
+                seen.append(j)
+            j += 1
+        return OrderedDict((days[k], 1) for k in sorted(seen))
+
+    quota = {d: 1 for d in days}
+    remaining = count - n
+    order = sorted(days, key=lambda d: avail[d], reverse=True)
+    while remaining > 0:
+        progressed = False
+        for d in order:
+            if remaining == 0:
+                break
+            if quota[d] < avail[d]:
+                quota[d] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
+    return OrderedDict((d, quota[d]) for d in days)
+
+
 @app.post("/api/trips/{trip_id}/album/generate", response_model=AlbumOut)
 async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Session = Depends(get_db)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
@@ -664,6 +807,7 @@ async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Sessio
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
 
     count = max(1, min(request.count, 100))
+    instructions = (request.instructions or "").strip()
 
     photos = (
         db.query(Photo)
@@ -674,13 +818,85 @@ async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Sessio
     if not photos:
         raise HTTPException(status_code=400, detail="Aucune photo dans ce voyage")
 
-    if count >= len(photos):
+    # People present per photo (from recognised faces) — used to filter on the
+    # instruction and to enrich the LLM prompt.
+    photo_people: dict[int, set[str]] = defaultdict(set)
+    filter_summary: str | None = None
+    pool = photos
+    filtered = False
+
+    if instructions:
+        people = db.query(Person).filter(Person.trip_id == trip_id).all()
+        rows = (
+            db.query(Face.photo_id, Person.name)
+            .join(Person, Face.person_id == Person.id)
+            .filter(Person.trip_id == trip_id)
+            .all()
+        )
+        for photo_id, name in rows:
+            photo_people[photo_id].add(name)
+
+        inc_p, exc_p, inc_c = _parse_album_instructions(instructions, people)
+        positives = inc_p | inc_c
+
+        def _eligible(p: Photo) -> bool:
+            present = photo_people.get(p.id, set())
+            if exc_p and (present & exc_p):
+                return False
+            if positives:
+                return bool(present & inc_p) or (p.category in inc_c)
+            return True
+
+        if inc_p or exc_p or inc_c:
+            pool = [p for p in photos if _eligible(p)]
+            filtered = True
+            parts = []
+            if inc_p:
+                parts.append("avec : " + ", ".join(sorted(inc_p)))
+            if inc_c:
+                parts.append("catégories : " + ", ".join(sorted(inc_c)))
+            if exc_p:
+                parts.append("sans : " + ", ".join(sorted(exc_p)))
+            filter_summary = " • ".join(parts)
+        else:
+            filter_summary = "consigne transmise à l'IA"
+
+        if not pool:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Aucune photo ne correspond à la consigne ({filter_summary}).",
+            )
+
+    count = max(1, min(count, len(pool)))
+
+    if count >= len(pool):
         return AlbumOut(
-            album_title=f"{trip.name} — L'intégrale",
-            album_description=f"Toutes les {len(photos)} photos de votre voyage en/au {trip.country}.",
-            photos=[PhotoOut.model_validate(p) for p in photos],
+            album_title=f"{trip.name} — L'intégrale" if not filtered else f"Album — {trip.name}",
+            album_description=(
+                f"Les {len(pool)} photos correspondant à la consigne." if filtered
+                else f"Toutes les {len(pool)} photos de votre voyage en/au {trip.country}."
+            ),
+            photos=[PhotoOut.model_validate(p) for p in pool],
+            filter_summary=filter_summary,
         )
 
+    # Group by day (pool already ordered by taken_at asc, nulls last) and
+    # allocate a per-day quota so the album spans the whole trip.
+    by_day: "OrderedDict[str, list[Photo]]" = OrderedDict()
+    for p in pool:
+        key = str(p.taken_at.date()) if p.taken_at else "sans-date"
+        by_day.setdefault(key, []).append(p)
+    quota = _allocate_album_quota(by_day, count)
+
+    # Send the LLM only a bounded candidate set (~130 photos total; the full
+    # library overflows the local text model's context). The cap is always >=
+    # the day's quota so the model can fill it; enforcement below still draws
+    # from all photos if the model under-delivers.
+    per_day_cap = max(1, 130 // len(quota))
+    candidates: list[Photo] = []
+    for day, q in quota.items():
+        cap = min(len(by_day[day]), max(q, per_day_cap))
+        candidates.extend(_even_sample(by_day[day], cap))
     photos_info = [
         {
             "id": p.id,
@@ -688,25 +904,54 @@ async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Sessio
             "category": p.category,
             "location_name": p.location_name,
             "ai_description": p.ai_description,
+            "people": sorted(photo_people.get(p.id, ())) or None,
         }
-        for p in photos
+        for p in candidates
     ]
 
     ctx = _build_trip_context(trip, db)
-    result = await generate_album_selection(count, photos_info, ctx=ctx)
-    selected_ids = result.get("selected_ids", [])
+    result = await generate_album_selection(
+        count, photos_info, ctx=ctx, per_day_target=quota, instructions=instructions or None
+    )
+    llm_ids = result.get("selected_ids", [])
 
-    if not selected_ids:
-        selected_ids = [p.id for p in photos[:count]]
+    # Enforce the quota: use the LLM's picks as the within-day preference,
+    # then top up each day evenly so no day is over- or under-represented.
+    # Top-ups draw from the (already eligibility-filtered) pool, so the
+    # instruction's hard constraints are never violated.
+    by_id = {p.id: p for p in pool}
+    llm_by_day: dict[str, list[Photo]] = defaultdict(list)
+    for pid in llm_ids:
+        p = by_id.get(pid)
+        if p is not None:
+            key = str(p.taken_at.date()) if p.taken_at else "sans-date"
+            llm_by_day[key].append(p)
 
-    id_order = {pid: idx for idx, pid in enumerate(selected_ids)}
-    selected = db.query(Photo).filter(Photo.id.in_(selected_ids)).all()
-    selected.sort(key=lambda p: id_order.get(p.id, 999))
+    chosen: list[Photo] = []
+    for day, q in quota.items():
+        picks: list[Photo] = []
+        picked_ids: set[int] = set()
+        for p in llm_by_day.get(day, []):
+            if len(picks) >= q:
+                break
+            picks.append(p)
+            picked_ids.add(p.id)
+        if len(picks) < q:
+            pool = [p for p in by_day[day] if p.id not in picked_ids]
+            picks.extend(_even_sample(pool, q - len(picks)))
+        chosen.extend(picks)
+
+    # Strict chronological order — the album reads forward, like the trip itself.
+    chosen.sort(key=lambda p: (p.taken_at is None, p.taken_at or datetime.min))
+
+    if not chosen:
+        chosen = list(pool[:count])
 
     return AlbumOut(
         album_title=result.get("album_title", f"Album — {trip.name}"),
         album_description=result.get("album_description", ""),
-        photos=[PhotoOut.model_validate(p) for p in selected],
+        photos=[PhotoOut.model_validate(p) for p in chosen],
+        filter_summary=filter_summary,
     )
 
 

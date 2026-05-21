@@ -4,9 +4,11 @@ from pathlib import Path
 
 class Settings(BaseSettings):
     anthropic_api_key: str = ""
-    ai_provider: str = "anthropic"
+    ai_provider: str = "anthropic"  # text provider: anthropic | ollama | llamacpp (vision is always Anthropic)
     ollama_base_url: str = "http://host.docker.internal:11434"
     ollama_model: str = "qwen3.5:9b"
+    llamacpp_base_url: str = "http://host.docker.internal:8181"
+    llamacpp_model: str = "qwen"  # llama-server accepts any value; the OpenAI API just requires the field
     database_url: str = "sqlite:///./data/travel_tracker.db"
     photo_storage_path: str = "./data/photos"
     thumbnail_storage_path: str = "./data/thumbnails"

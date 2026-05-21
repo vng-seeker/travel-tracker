@@ -9,10 +9,11 @@ import {
   WifiOff,
   Cpu,
   Cloud,
+  Server,
   RefreshCw,
 } from "lucide-react";
 import api from "../../api/client";
-import { AppSettings, OllamaStatus } from "../../types";
+import { AppSettings, OllamaStatus, LlamacppStatus } from "../../types";
 
 export default function SettingsPanel() {
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -23,9 +24,13 @@ export default function SettingsPanel() {
   const [provider, setProvider] = useState<string>("anthropic");
   const [ollamaUrl, setOllamaUrl] = useState<string>("");
   const [ollamaModel, setOllamaModel] = useState<string>("");
+  const [llamacppUrl, setLlamacppUrl] = useState<string>("");
+  const [llamacppModel, setLlamacppModel] = useState<string>("");
 
   const [ollamaStatus, setOllamaStatus] = useState<OllamaStatus | null>(null);
   const [checkingOllama, setCheckingOllama] = useState(false);
+  const [llamacppStatus, setLlamacppStatus] = useState<LlamacppStatus | null>(null);
+  const [checkingLlamacpp, setCheckingLlamacpp] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -35,6 +40,8 @@ export default function SettingsPanel() {
         setProvider(data.ai_provider);
         setOllamaUrl(data.ollama_base_url);
         setOllamaModel(data.ollama_model);
+        setLlamacppUrl(data.llamacpp_base_url);
+        setLlamacppModel(data.llamacpp_model);
       } finally {
         setLoading(false);
       }
@@ -60,6 +67,19 @@ export default function SettingsPanel() {
     }
   }, [ollamaModel]);
 
+  const checkLlamacpp = useCallback(async () => {
+    setCheckingLlamacpp(true);
+    setLlamacppStatus(null);
+    try {
+      const { data } = await api.get<LlamacppStatus>("/api/settings/llamacpp-status");
+      setLlamacppStatus(data);
+    } catch {
+      setLlamacppStatus({ status: "error", error: "Impossible de joindre le backend" });
+    } finally {
+      setCheckingLlamacpp(false);
+    }
+  }, []);
+
   const handleSave = async () => {
     setSaving(true);
     setSaved(false);
@@ -68,6 +88,8 @@ export default function SettingsPanel() {
         ai_provider: provider,
         ollama_base_url: ollamaUrl,
         ollama_model: ollamaModel,
+        llamacpp_base_url: llamacppUrl,
+        llamacpp_model: llamacppModel,
       });
       setSettings(data);
       setSaved(true);
@@ -81,7 +103,9 @@ export default function SettingsPanel() {
     settings &&
     (provider !== settings.ai_provider ||
       ollamaUrl !== settings.ollama_base_url ||
-      ollamaModel !== settings.ollama_model);
+      ollamaModel !== settings.ollama_model ||
+      llamacppUrl !== settings.llamacpp_base_url ||
+      llamacppModel !== settings.llamacpp_model);
 
   if (loading) {
     return (
@@ -100,9 +124,9 @@ export default function SettingsPanel() {
 
       {/* Provider selector */}
       <section className="bg-white rounded-xl shadow-sm border p-6 space-y-5">
-        <h3 className="text-lg font-semibold text-gray-700">Fournisseur IA</h3>
+        <h3 className="text-lg font-semibold text-gray-700">Fournisseur IA (texte)</h3>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-3 gap-4">
           <button
             onClick={() => setProvider("anthropic")}
             className={`flex items-center gap-3 p-4 rounded-xl border-2 transition-all ${
@@ -140,7 +164,32 @@ export default function SettingsPanel() {
               <p className="text-xs text-gray-500">Modèle local — pas de clé API</p>
             </div>
           </button>
+
+          <button
+            onClick={() => setProvider("llamacpp")}
+            className={`flex items-center gap-3 p-4 rounded-xl border-2 transition-all ${
+              provider === "llamacpp"
+                ? "border-amber-500 bg-amber-50 shadow-md"
+                : "border-gray-200 hover:border-gray-300 bg-white"
+            }`}
+          >
+            <Server
+              className={`w-8 h-8 ${provider === "llamacpp" ? "text-amber-600" : "text-gray-400"}`}
+            />
+            <div className="text-left">
+              <p className={`font-semibold ${provider === "llamacpp" ? "text-amber-700" : "text-gray-700"}`}>
+                llama.cpp (local)
+              </p>
+              <p className="text-xs text-gray-500">llama-server — API OpenAI</p>
+            </div>
+          </button>
         </div>
+
+        <p className="text-xs text-gray-400 border-t pt-3">
+          Ce choix concerne la génération de <strong>texte</strong> (résumés de journée, sélection d'album).
+          L'<strong>analyse vision des photos</strong> utilise toujours Anthropic Claude (clé&nbsp;
+          <code className="bg-gray-100 px-1 rounded">ANTHROPIC_API_KEY</code>).
+        </p>
       </section>
 
       {/* Ollama config */}
@@ -239,6 +288,95 @@ export default function SettingsPanel() {
                   </div>
                 ) : (
                   <p className="text-sm text-red-600">{ollamaStatus.error}</p>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* llama.cpp config */}
+      {provider === "llamacpp" && (
+        <section className="bg-white rounded-xl shadow-sm border p-6 space-y-5">
+          <h3 className="text-lg font-semibold text-gray-700">Configuration llama.cpp</h3>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-600 mb-1.5">URL du serveur llama-server</label>
+            <input
+              type="text"
+              value={llamacppUrl}
+              onChange={(e) => setLlamacppUrl(e.target.value)}
+              placeholder="http://host.docker.internal:8181"
+              className="w-full px-4 py-2.5 border rounded-lg focus:ring-2 focus:ring-amber-400 focus:border-amber-400 text-sm"
+            />
+            <p className="text-xs text-gray-400 mt-1">
+              Endpoint OpenAI <code className="bg-gray-100 px-1 rounded">/v1/chat/completions</code>. Depuis Docker, utilisez{" "}
+              <code className="bg-gray-100 px-1 rounded">host.docker.internal</code> pour atteindre l'hôte.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-gray-600 mb-1.5">Nom du modèle</label>
+            <input
+              type="text"
+              value={llamacppModel}
+              onChange={(e) => setLlamacppModel(e.target.value)}
+              placeholder="qwen"
+              className="w-full px-4 py-2.5 border rounded-lg focus:ring-2 focus:ring-amber-400 focus:border-amber-400 text-sm"
+            />
+            <p className="text-xs text-gray-400 mt-1">
+              llama-server sert un seul modèle ; ce champ est requis par l'API mais sa valeur est ignorée.
+            </p>
+          </div>
+
+          <div className="border-t pt-4 mt-4">
+            <button
+              onClick={checkLlamacpp}
+              disabled={checkingLlamacpp}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-50 text-sm font-medium transition-colors"
+            >
+              {checkingLlamacpp ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <RefreshCw className="w-4 h-4" />
+              )}
+              Tester la connexion
+            </button>
+
+            {llamacppStatus && (
+              <div
+                className={`mt-3 p-4 rounded-lg border ${
+                  llamacppStatus.status === "connected"
+                    ? "bg-amber-50 border-amber-200"
+                    : "bg-red-50 border-red-200"
+                }`}
+              >
+                <div className="flex items-center gap-2 mb-2">
+                  {llamacppStatus.status === "connected" ? (
+                    <>
+                      <Wifi className="w-4 h-4 text-amber-600" />
+                      <span className="font-medium text-amber-700">Connecté</span>
+                    </>
+                  ) : (
+                    <>
+                      <WifiOff className="w-4 h-4 text-red-600" />
+                      <span className="font-medium text-red-700">Erreur de connexion</span>
+                    </>
+                  )}
+                </div>
+
+                {llamacppStatus.status === "connected" ? (
+                  <div className="space-y-1.5 text-sm">
+                    <p className="text-gray-600 break-all">
+                      <span className="font-medium">Modèle chargé :</span>{" "}
+                      {llamacppStatus.model_path?.split("/").pop() || "inconnu"}
+                    </p>
+                    <p className="text-xs text-gray-400">
+                      Vision : {llamacppStatus.vision ? "oui" : "non (texte uniquement — les photos passent par Claude)"}
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-sm text-red-600">{llamacppStatus.error}</p>
                 )}
               </div>
             )}

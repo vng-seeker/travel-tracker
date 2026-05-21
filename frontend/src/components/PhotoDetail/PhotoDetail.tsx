@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { X, MapPin, Calendar, Tag, Trash2, User, Pencil, Check, Loader2, RotateCcw } from "lucide-react";
+import { X, MapPin, Calendar, Tag, Trash2, User, Pencil, Check, Loader2, RotateCcw, ChevronLeft, ChevronRight } from "lucide-react";
 import api from "../../api/client";
 import type { Photo, Face } from "../../types";
 
@@ -20,13 +20,39 @@ interface Props {
   onClose: () => void;
   onDelete: (id: number) => void;
   onPhotoUpdated?: (photo: Photo) => void;
+  onPrev?: () => void;
+  onNext?: () => void;
+  hasPrev?: boolean;
+  hasNext?: boolean;
 }
 
-export default function PhotoDetail({ photo, onClose, onDelete, onPhotoUpdated }: Props) {
+export default function PhotoDetail({ photo, onClose, onDelete, onPhotoUpdated, onPrev, onNext, hasPrev, hasNext }: Props) {
   const [faces, setFaces] = useState<Face[]>([]);
   const [editingDesc, setEditingDesc] = useState(false);
   const [descDraft, setDescDraft] = useState(photo.ai_description || "");
   const [saving, setSaving] = useState(false);
+
+  // Keyboard navigation: ←/→ to move between photos, Esc to close.
+  // Ignored while typing in the description editor.
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) {
+        return;
+      }
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        onPrev?.();
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        onNext?.();
+      } else if (e.key === "Escape") {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [onPrev, onNext, onClose]);
 
   useEffect(() => {
     api
@@ -78,6 +104,25 @@ export default function PhotoDetail({ photo, onClose, onDelete, onPhotoUpdated }
           >
             <X size={20} />
           </button>
+
+          {hasPrev && onPrev && (
+            <button
+              onClick={onPrev}
+              aria-label="Photo précédente"
+              className="absolute top-1/2 left-3 -translate-y-1/2 p-2 bg-black/40 hover:bg-black/60 rounded-full text-white transition-colors"
+            >
+              <ChevronLeft size={24} />
+            </button>
+          )}
+          {hasNext && onNext && (
+            <button
+              onClick={onNext}
+              aria-label="Photo suivante"
+              className="absolute top-1/2 right-3 -translate-y-1/2 p-2 bg-black/40 hover:bg-black/60 rounded-full text-white transition-colors"
+            >
+              <ChevronRight size={24} />
+            </button>
+          )}
 
           {isProcessing && (
             <div className="absolute top-3 left-3 flex items-center gap-2 px-3 py-1.5 bg-amber-500/90 rounded-full text-white text-xs font-medium">

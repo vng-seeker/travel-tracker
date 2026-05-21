@@ -17,9 +17,16 @@ dist/
 # Data (volumes Docker)
 data/
 
+# Host photo working dir (originals/triage/imports — large, not part of the app)
+photos/
+
+# Build artifacts
+*.tsbuildinfo
+
 # OS
 .DS_Store
 Thumbs.db
+._*
 
 # IDE
 .vscode/

@@ -97,6 +97,7 @@ export interface Album {
   album_title: string;
   album_description: string;
   photos: Photo[];
+  filter_summary?: string | null;
 }
 
 export interface SavedAlbumSummary {
@@ -121,6 +122,8 @@ export interface AppSettings {
   ai_provider: string;
   ollama_base_url: string;
   ollama_model: string;
+  llamacpp_base_url: string;
+  llamacpp_model: string;
   claude_model: string;
 }
 
@@ -129,6 +132,13 @@ export interface OllamaStatus {
   models: string[];
   current_model: string;
   current_model_available: boolean;
+  error?: string;
+}
+
+export interface LlamacppStatus {
+  status: string;
+  model_path?: string;
+  vision?: boolean;
   error?: string;
 }
 

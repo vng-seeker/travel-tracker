@@ -88,10 +88,18 @@ export default function App() {
   const fetchPhotos = useCallback(async () => {
     if (!selectedTrip) return;
     try {
-      const { data } = await api.get<Photo[]>(
-        `/api/trips/${selectedTrip.id}/photos?limit=500`
-      );
-      setPhotos(data);
+      // The API caps each response at 500 photos, so paginate via offset
+      // until a short page is returned to load the whole trip.
+      const pageSize = 500;
+      const all: Photo[] = [];
+      for (let offset = 0; ; offset += pageSize) {
+        const { data } = await api.get<Photo[]>(
+          `/api/trips/${selectedTrip.id}/photos?limit=${pageSize}&offset=${offset}`
+        );
+        all.push(...data);
+        if (data.length < pageSize) break;
+      }
+      setPhotos(all);
     } catch (err) {
       console.error("Failed to fetch photos:", err);
     }
@@ -266,6 +274,17 @@ export default function App() {
       setSelectedPhoto(updated);
     }
   }, [selectedPhoto]);
+
+  // Navigate prev/next in the lightbox, following the on-screen order
+  // (photos are kept sorted by taken_at, like the journal/album).
+  const navigatePhoto = useCallback((dir: 1 | -1) => {
+    setSelectedPhoto((cur) => {
+      if (!cur) return cur;
+      const idx = photos.findIndex((p) => p.id === cur.id);
+      if (idx === -1) return cur;
+      return photos[idx + dir] ?? cur;
+    });
+  }, [photos]);
 
   const handleSelectTrip = (trip: Trip) => {
     setSelectedTrip(trip);
@@ -552,14 +571,21 @@ export default function App() {
         </div>
       )}
 
-      {selectedPhoto && (
-        <PhotoDetail
-          photo={selectedPhoto}
-          onClose={() => setSelectedPhoto(null)}
-          onDelete={handleDeletePhoto}
-          onPhotoUpdated={handlePhotoUpdated}
-        />
-      )}
+      {selectedPhoto && (() => {
+        const idx = photos.findIndex((p) => p.id === selectedPhoto.id);
+        return (
+          <PhotoDetail
+            photo={selectedPhoto}
+            onClose={() => setSelectedPhoto(null)}
+            onDelete={handleDeletePhoto}
+            onPhotoUpdated={handlePhotoUpdated}
+            onPrev={() => navigatePhoto(-1)}
+            onNext={() => navigatePhoto(1)}
+            hasPrev={idx > 0}
+            hasNext={idx >= 0 && idx < photos.length - 1}
+          />
+        );
+      })()}
     </div>
   );
 }

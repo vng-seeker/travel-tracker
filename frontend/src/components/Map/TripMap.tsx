@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -45,9 +45,15 @@ function createPhotoIcon(photo: Photo): L.DivIcon {
 
 function FitBounds({ photos }: { photos: Photo[] }) {
   const map = useMap();
+  const fittedCountRef = useRef(0);
+
   useEffect(() => {
     const geoPhotos = photos.filter((p) => p.latitude && p.longitude);
     if (geoPhotos.length === 0) return;
+    // Only fit bounds on first load or when new photos are actually added
+    if (geoPhotos.length === fittedCountRef.current) return;
+    fittedCountRef.current = geoPhotos.length;
+
     const bounds = L.latLngBounds(
       geoPhotos.map((p) => [p.latitude!, p.longitude!])
     );

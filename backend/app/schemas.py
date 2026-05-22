@@ -208,3 +208,44 @@ class AppSettingsUpdate(BaseModel):
     ollama_model: str | None = None
     llamacpp_base_url: str | None = None
     llamacpp_model: str | None = None
+
+
+# ── Auth & sharing ──────────────────────────────────────────
+
+class LoginRequest(BaseModel):
+    password: str
+
+
+class SessionInfo(BaseModel):
+    authenticated: bool = False
+    role: str | None = None  # "admin" | "share" | None
+
+
+class ShareCreate(BaseModel):
+    label: str | None = None
+    password: str | None = None
+    expires_in_days: int | None = None  # None = no expiry
+
+
+class ShareOut(BaseModel):
+    """Owner-facing view of a share link (includes the secret token)."""
+    id: int
+    trip_id: int
+    token: str
+    label: str | None
+    has_password: bool
+    expires_at: datetime | None
+    revoked: bool
+    created_at: datetime
+    last_accessed_at: datetime | None
+
+
+class ShareInfo(BaseModel):
+    """Public, pre-unlock view of a share link. Reveals as little as possible."""
+    trip_name: str
+    requires_password: bool
+    valid: bool
+
+
+class ShareUnlock(BaseModel):
+    password: str | None = None

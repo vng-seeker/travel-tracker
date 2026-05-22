@@ -1,6 +1,6 @@
 from datetime import datetime, date
 from sqlalchemy import (
-    Integer, String, Float, DateTime, Date, Text, LargeBinary,
+    Integer, String, Float, DateTime, Date, Text, LargeBinary, Boolean,
     ForeignKey, UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -29,6 +29,31 @@ class Trip(Base):
     summaries: Mapped[list["DaySummary"]] = relationship("DaySummary", back_populates="trip", cascade="all, delete-orphan")
     people: Mapped[list["Person"]] = relationship("Person", back_populates="trip", cascade="all, delete-orphan")
     saved_albums: Mapped[list["SavedAlbum"]] = relationship("SavedAlbum", back_populates="trip", cascade="all, delete-orphan")
+    shares: Mapped[list["TripShare"]] = relationship("TripShare", back_populates="trip", cascade="all, delete-orphan")
+
+
+class TripShare(Base):
+    """A secret, revocable, read-only share link for one trip."""
+    __tablename__ = "trip_shares"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    trip_id: Mapped[int] = mapped_column(Integer, ForeignKey("trips.id"), index=True)
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    label: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    trip: Mapped["Trip"] = relationship("Trip", back_populates="shares")
+
+    def is_valid(self) -> bool:
+        if self.revoked:
+            return False
+        if self.expires_at and self.expires_at < datetime.utcnow():
+            return False
+        return True
 
 
 class Photo(Base):

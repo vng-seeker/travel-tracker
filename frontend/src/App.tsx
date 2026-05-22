@@ -13,6 +13,8 @@ import {
   CheckCircle,
   AlertTriangle,
   Settings,
+  Share2,
+  LogOut,
 } from "lucide-react";
 import api from "./api/client";
 import TripDashboard from "./components/TripDashboard/TripDashboard";
@@ -24,7 +26,17 @@ import PhotoDetail from "./components/PhotoDetail/PhotoDetail";
 import People from "./components/People/People";
 import Album from "./components/Album/Album";
 import SettingsPanel from "./components/Settings/Settings";
+import ShareManager from "./components/Shared/ShareManager";
 import type { Trip, Photo, DayInfo, TripStats, ViewMode } from "./types";
+
+async function logout() {
+  try {
+    await api.post("/api/auth/logout");
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent("mn-unauthorized"));
+}
 
 const NAV_ITEMS: { id: ViewMode; label: string; icon: typeof Map }[] = [
   { id: "map", label: "Carte", icon: Map },
@@ -59,6 +71,7 @@ export default function App() {
   const [stats, setStats] = useState<TripStats | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [showTripConfig, setShowTripConfig] = useState(false);
+  const [showShareManager, setShowShareManager] = useState(false);
 
   // Upload queue state (lives at App level to persist across tab switches)
   const [uploadFiles, setUploadFiles] = useState<UploadingFile[]>([]);
@@ -330,11 +343,21 @@ export default function App() {
   // Dashboard view
   if (!selectedTrip) {
     return (
-      <TripDashboard
-        trips={trips}
-        onSelectTrip={handleSelectTrip}
-        onTripsChange={fetchTrips}
-      />
+      <div className="relative">
+        <button
+          onClick={logout}
+          className="fixed top-4 right-4 z-40 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
+          title="Se déconnecter"
+        >
+          <LogOut size={15} />
+          <span className="hidden sm:inline">Déconnexion</span>
+        </button>
+        <TripDashboard
+          trips={trips}
+          onSelectTrip={handleSelectTrip}
+          onTripsChange={fetchTrips}
+        />
+      </div>
     );
   }
 
@@ -393,6 +416,13 @@ export default function App() {
               title="Configurer le voyage"
             >
               <Settings size={16} />
+            </button>
+            <button
+              onClick={() => setShowShareManager(true)}
+              className="p-1.5 rounded-lg hover:bg-stone-100 text-stone-300 hover:text-vietnam-red transition-colors"
+              title="Partager ce voyage"
+            >
+              <Share2 size={16} />
             </button>
           </div>
 
@@ -569,6 +599,14 @@ export default function App() {
             {procStatus.errors} photo{procStatus.errors > 1 ? "s" : ""} en erreur d'analyse
           </p>
         </div>
+      )}
+
+      {showShareManager && (
+        <ShareManager
+          tripId={selectedTrip.id}
+          tripName={selectedTrip.name}
+          onClose={() => setShowShareManager(false)}
+        />
       )}
 
       {selectedPhoto && (() => {

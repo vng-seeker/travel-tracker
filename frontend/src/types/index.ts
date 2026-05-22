@@ -143,3 +143,26 @@ export interface LlamacppStatus {
 }
 
 export type ViewMode = "map" | "timeline" | "upload" | "people" | "album" | "settings";
+
+export interface SessionInfo {
+  authenticated: boolean;
+  role: "admin" | "share" | null;
+}
+
+export interface Share {
+  id: number;
+  trip_id: number;
+  token: string;
+  label: string | null;
+  has_password: boolean;
+  expires_at: string | null;
+  revoked: boolean;
+  created_at: string;
+  last_accessed_at: string | null;
+}
+
+export interface ShareInfo {
+  trip_name: string;
+  requires_password: boolean;
+  valid: boolean;
+}

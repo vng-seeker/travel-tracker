@@ -4,15 +4,19 @@ from collections import OrderedDict, defaultdict
 from datetime import date, datetime
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, status
+from datetime import timedelta
+
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, status, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct, text
+import secrets
 
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
-from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum
+from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare
+from . import auth
 from .schemas import (
     TripCreate, TripUpdate, TripOut,
     PhotoOut, PhotoUploadResponse, PhotoUpdate,
@@ -22,6 +26,7 @@ from .schemas import (
     AlbumGenerateRequest, AlbumOut,
     AlbumSaveRequest, SavedAlbumSummary, SavedAlbumFull,
     AppSettingsOut, AppSettingsUpdate,
+    LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
 )
 from .services.photos import validate_extension, save_photo, generate_thumbnail
 from .services.exif import extract_metadata_from_bytes
@@ -38,17 +43,59 @@ Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Travel Tracker", version="2.0.0")
 
+_cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+_cors_origins += [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-app.mount("/photos", StaticFiles(directory=settings.photo_storage_path), name="photos")
-app.mount("/thumbnails", StaticFiles(directory=settings.thumbnail_storage_path), name="thumbnails")
-app.mount("/face_crops", StaticFiles(directory=settings.face_crop_path), name="face_crops")
+
+# ── Authenticated media serving ─────────────────────────────
+# Photos/thumbnails are NOT served as open static files: each request is gated
+# by the session (owner, or a visitor who unlocked a share for that photo's
+# trip). Face crops are owner-only. <img> tags work transparently because the
+# browser attaches the session cookie automatically.
+
+def _safe_media_path(base_dir: str, filename: str) -> Path:
+    """Resolve `filename` inside `base_dir`, refusing path traversal."""
+    base = Path(base_dir).resolve()
+    target = (base / filename).resolve()
+    if base != target.parent and base not in target.parents:
+        raise HTTPException(status_code=404, detail="Fichier non trouvé")
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Fichier non trouvé")
+    return target
+
+
+@app.get("/photos/{filename}")
+async def serve_photo(filename: str, request: Request, db: Session = Depends(get_db)):
+    photo = db.query(Photo).filter(Photo.filename == filename).first()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Photo non trouvée")
+    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
+        raise HTTPException(status_code=401, detail="Accès non autorisé")
+    return FileResponse(_safe_media_path(settings.photo_storage_path, filename))
+
+
+@app.get("/thumbnails/{filename}")
+async def serve_thumbnail(filename: str, request: Request, db: Session = Depends(get_db)):
+    photo = db.query(Photo).filter(Photo.thumbnail_path == filename).first()
+    if not photo:
+        raise HTTPException(status_code=404, detail="Miniature non trouvée")
+    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
+        raise HTTPException(status_code=401, detail="Accès non autorisé")
+    return FileResponse(_safe_media_path(settings.thumbnail_storage_path, filename))
+
+
+@app.get("/face_crops/{filename}")
+async def serve_face_crop(filename: str, _: dict = Depends(auth.require_admin)):
+    # Facial recognition crops are owner-only; never exposed through shares.
+    return FileResponse(_safe_media_path(settings.face_crop_path, filename))
 
 
 def _run_migration():  # noqa: C901
@@ -196,6 +243,144 @@ async def health():
     return {"status": "ok"}
 
 
+# ── Auth (owner login) ───────────────────────────────────
+
+@app.post("/api/auth/login", response_model=SessionInfo)
+async def login(payload: LoginRequest, response: Response):
+    if not settings.admin_password:
+        raise HTTPException(status_code=503, detail="Aucun mot de passe administrateur n'est configuré (ADMIN_PASSWORD).")
+    if not auth.verify_admin_password(payload.password):
+        raise HTTPException(status_code=401, detail="Mot de passe incorrect")
+    auth.login_owner(response)
+    return SessionInfo(authenticated=True, role="admin")
+
+
+@app.post("/api/auth/logout")
+async def logout(response: Response):
+    auth.clear_session(response)
+    return {"message": "Déconnecté"}
+
+
+@app.get("/api/auth/session", response_model=SessionInfo)
+async def session_info(request: Request):
+    session = auth.get_session(request)
+    if auth.is_admin(session):
+        return SessionInfo(authenticated=True, role="admin")
+    if session.get("shares"):
+        return SessionInfo(authenticated=True, role="share")
+    return SessionInfo(authenticated=False, role=None)
+
+
+# ── Share links ──────────────────────────────────────────
+
+def _share_out(share: TripShare) -> ShareOut:
+    return ShareOut(
+        id=share.id,
+        trip_id=share.trip_id,
+        token=share.token,
+        label=share.label,
+        has_password=bool(share.password_hash),
+        expires_at=share.expires_at,
+        revoked=share.revoked,
+        created_at=share.created_at,
+        last_accessed_at=share.last_accessed_at,
+    )
+
+
+@app.post("/api/trips/{trip_id}/shares", response_model=ShareOut)
+async def create_share(
+    trip_id: int,
+    payload: ShareCreate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    expires_at = None
+    if payload.expires_in_days and payload.expires_in_days > 0:
+        expires_at = datetime.utcnow() + timedelta(days=payload.expires_in_days)
+    share = TripShare(
+        trip_id=trip_id,
+        token=secrets.token_urlsafe(24),
+        label=(payload.label or None),
+        password_hash=auth.hash_password(payload.password) if payload.password else None,
+        expires_at=expires_at,
+    )
+    db.add(share)
+    db.commit()
+    db.refresh(share)
+    return _share_out(share)
+
+
+@app.get("/api/trips/{trip_id}/shares", response_model=list[ShareOut])
+async def list_shares(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    shares = db.query(TripShare).filter(TripShare.trip_id == trip_id).order_by(TripShare.created_at.desc()).all()
+    return [_share_out(s) for s in shares]
+
+
+@app.delete("/api/shares/{share_id}")
+async def revoke_share(
+    share_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    share = db.query(TripShare).filter(TripShare.id == share_id).first()
+    if not share:
+        raise HTTPException(status_code=404, detail="Lien non trouvé")
+    db.delete(share)
+    db.commit()
+    return {"message": "Lien de partage révoqué"}
+
+
+def _lookup_share(db: Session, token: str) -> TripShare:
+    share = db.query(TripShare).filter(TripShare.token == token).first()
+    if not share:
+        raise HTTPException(status_code=404, detail="Lien introuvable")
+    return share
+
+
+@app.get("/api/shares/{token}", response_model=ShareInfo)
+async def get_share_info(token: str, db: Session = Depends(get_db)):
+    """Public, pre-unlock metadata for a share link."""
+    share = _lookup_share(db, token)
+    return ShareInfo(
+        trip_name=share.trip.name if share.is_valid() else "",
+        requires_password=bool(share.password_hash),
+        valid=share.is_valid(),
+    )
+
+
+@app.post("/api/shares/{token}/unlock", response_model=SessionInfo)
+async def unlock_share(token: str, payload: ShareUnlock, request: Request, response: Response, db: Session = Depends(get_db)):
+    share = _lookup_share(db, token)
+    if not share.is_valid():
+        raise HTTPException(status_code=410, detail="Ce lien de partage n'est plus valide")
+    if share.password_hash:
+        if not payload.password or not auth.verify_password(payload.password, share.password_hash):
+            raise HTTPException(status_code=401, detail="Mot de passe incorrect")
+    share.last_accessed_at = datetime.utcnow()
+    db.commit()
+    auth.grant_share(request, response, share.id)
+    return SessionInfo(authenticated=True, role="share")
+
+
+@app.get("/api/shares/{token}/trip", response_model=TripOut)
+async def get_shared_trip(token: str, request: Request, db: Session = Depends(get_db)):
+    """Resolve a share token to its trip, for the read-only visitor view.
+    Requires the visitor to have unlocked this share first."""
+    share = _lookup_share(db, token)
+    if not share.is_valid():
+        raise HTTPException(status_code=410, detail="Ce lien de partage n'est plus valide")
+    if not auth.can_access_trip(db, auth.get_session(request), share.trip_id):
+        raise HTTPException(status_code=401, detail="Lien verrouillé")
+    return _enrich_trip(share.trip, db)
+
+
 # ── Settings ─────────────────────────────────────────────
 
 def _settings_out() -> AppSettingsOut:
@@ -210,12 +395,12 @@ def _settings_out() -> AppSettingsOut:
 
 
 @app.get("/api/settings", response_model=AppSettingsOut)
-async def get_settings():
+async def get_settings(_: dict = Depends(auth.require_admin)):
     return _settings_out()
 
 
 @app.patch("/api/settings", response_model=AppSettingsOut)
-async def update_settings(payload: AppSettingsUpdate):
+async def update_settings(payload: AppSettingsUpdate, _: dict = Depends(auth.require_admin)):
     if payload.ai_provider is not None:
         if payload.ai_provider not in ("anthropic", "ollama", "llamacpp"):
             raise HTTPException(status_code=400, detail="ai_provider doit être 'anthropic', 'ollama' ou 'llamacpp'")
@@ -234,7 +419,7 @@ async def update_settings(payload: AppSettingsUpdate):
 
 
 @app.get("/api/settings/llamacpp-status")
-async def check_llamacpp_status():
+async def check_llamacpp_status(_: dict = Depends(auth.require_admin)):
     """Check if the llama.cpp server is reachable; report loaded model + vision capability."""
     import httpx
     try:
@@ -253,7 +438,7 @@ async def check_llamacpp_status():
 
 
 @app.get("/api/settings/ollama-status")
-async def check_ollama_status():
+async def check_ollama_status(_: dict = Depends(auth.require_admin)):
     """Check if Ollama is reachable and list available models."""
     import httpx
     try:
@@ -310,7 +495,7 @@ def _enrich_trip(trip: Trip, db: Session) -> dict:
 
 
 @app.post("/api/trips", response_model=TripOut)
-async def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
+async def create_trip(payload: TripCreate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     lat, lng, zoom = await geocode_country(payload.country)
     trip = Trip(
         name=payload.name,
@@ -331,13 +516,13 @@ async def create_trip(payload: TripCreate, db: Session = Depends(get_db)):
 
 
 @app.get("/api/trips", response_model=list[TripOut])
-async def list_trips(db: Session = Depends(get_db)):
+async def list_trips(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trips = db.query(Trip).order_by(Trip.created_at.desc()).all()
     return [_enrich_trip(t, db) for t in trips]
 
 
 @app.get("/api/trips/{trip_id}", response_model=TripOut)
-async def get_trip(trip_id: int, db: Session = Depends(get_db)):
+async def get_trip(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -345,7 +530,7 @@ async def get_trip(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.put("/api/trips/{trip_id}", response_model=TripOut)
-async def update_trip(trip_id: int, payload: TripUpdate, db: Session = Depends(get_db)):
+async def update_trip(trip_id: int, payload: TripUpdate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -357,7 +542,7 @@ async def update_trip(trip_id: int, payload: TripUpdate, db: Session = Depends(g
 
 
 @app.delete("/api/trips/{trip_id}")
-async def delete_trip(trip_id: int, db: Session = Depends(get_db)):
+async def delete_trip(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -391,6 +576,7 @@ async def upload_photo(
     file: UploadFile = File(...),
     skip_ai: bool = False,
     db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
 ):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
@@ -463,7 +649,7 @@ async def upload_photo(
 
 
 @app.post("/api/trips/{trip_id}/photos/analyze-pending")
-async def analyze_pending_photos(trip_id: int, db: Session = Depends(get_db)):
+async def analyze_pending_photos(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     """Queue all photos without AI analysis for background processing."""
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
@@ -488,7 +674,7 @@ async def analyze_pending_photos(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/trips/{trip_id}/photos/processing-status")
-async def get_processing_status(trip_id: int, db: Session = Depends(get_db)):
+async def get_processing_status(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     pending = db.query(func.count(Photo.id)).filter(
         Photo.trip_id == trip_id, Photo.processing_status.in_(["pending", "processing"])
     ).scalar() or 0
@@ -521,6 +707,7 @@ async def list_photos(
     day: date | None = None,
     person_id: int | None = None,
     db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_trip_access),
 ):
     limit = min(limit, 500)
     query = db.query(Photo).filter(Photo.trip_id == trip_id)
@@ -540,15 +727,17 @@ async def list_photos(
 
 
 @app.get("/api/photos/{photo_id}", response_model=PhotoOut)
-async def get_photo(photo_id: int, db: Session = Depends(get_db)):
+async def get_photo(photo_id: int, request: Request, db: Session = Depends(get_db)):
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo non trouvée")
+    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
+        raise HTTPException(status_code=401, detail="Accès non autorisé")
     return PhotoOut.model_validate(photo)
 
 
 @app.delete("/api/photos/{photo_id}")
-async def delete_photo(photo_id: int, db: Session = Depends(get_db)):
+async def delete_photo(photo_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo non trouvée")
@@ -559,7 +748,7 @@ async def delete_photo(photo_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/photos/bulk-delete")
-async def bulk_delete_photos(request: BulkDeleteRequest, db: Session = Depends(get_db)):
+async def bulk_delete_photos(request: BulkDeleteRequest, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     if len(request.ids) > 200:
         raise HTTPException(status_code=400, detail="Maximum 200 photos à la fois")
     photos = db.query(Photo).filter(Photo.id.in_(request.ids)).all()
@@ -573,7 +762,7 @@ async def bulk_delete_photos(request: BulkDeleteRequest, db: Session = Depends(g
 
 
 @app.patch("/api/photos/{photo_id}", response_model=PhotoOut)
-async def update_photo(photo_id: int, payload: PhotoUpdate, db: Session = Depends(get_db)):
+async def update_photo(photo_id: int, payload: PhotoUpdate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo non trouvée")
@@ -587,7 +776,7 @@ async def update_photo(photo_id: int, payload: PhotoUpdate, db: Session = Depend
 # ── Days & Summaries (scoped by trip) ───────────────────
 
 @app.get("/api/trips/{trip_id}/days")
-async def list_days(trip_id: int, db: Session = Depends(get_db)):
+async def list_days(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
     rows = (
         db.query(func.date(Photo.taken_at).label("day"), func.count(Photo.id).label("count"))
         .filter(Photo.trip_id == trip_id, Photo.taken_at.isnot(None))
@@ -609,7 +798,7 @@ async def list_days(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/trips/{trip_id}/summaries/generate", response_model=DaySummaryOut)
-async def generate_summary(trip_id: int, request: GenerateSummaryRequest, db: Session = Depends(get_db)):
+async def generate_summary(trip_id: int, request: GenerateSummaryRequest, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -657,7 +846,7 @@ async def generate_summary(trip_id: int, request: GenerateSummaryRequest, db: Se
 
 
 @app.patch("/api/summaries/{summary_id}", response_model=DaySummaryOut)
-async def update_summary(summary_id: int, payload: DaySummaryUpdate, db: Session = Depends(get_db)):
+async def update_summary(summary_id: int, payload: DaySummaryUpdate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     summary = db.query(DaySummary).filter(DaySummary.id == summary_id).first()
     if not summary:
         raise HTTPException(status_code=404, detail="Résumé non trouvé")
@@ -669,7 +858,7 @@ async def update_summary(summary_id: int, payload: DaySummaryUpdate, db: Session
 
 
 @app.get("/api/trips/{trip_id}/stats", response_model=TripStatsOut)
-async def get_stats(trip_id: int, db: Session = Depends(get_db)):
+async def get_stats(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
     total_photos = db.query(func.count(Photo.id)).filter(Photo.trip_id == trip_id).scalar() or 0
     total_days = (
         db.query(func.count(distinct(func.date(Photo.taken_at))))
@@ -801,7 +990,7 @@ def _allocate_album_quota(by_day: "OrderedDict", count: int) -> "OrderedDict":
 
 
 @app.post("/api/trips/{trip_id}/album/generate", response_model=AlbumOut)
-async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Session = Depends(get_db)):
+async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -958,7 +1147,7 @@ async def generate_album(trip_id: int, request: AlbumGenerateRequest, db: Sessio
 # ── Saved Albums ─────────────────────────────────────────
 
 @app.post("/api/trips/{trip_id}/albums", response_model=SavedAlbumSummary)
-async def save_album(trip_id: int, request: AlbumSaveRequest, db: Session = Depends(get_db)):
+async def save_album(trip_id: int, request: AlbumSaveRequest, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -987,7 +1176,7 @@ async def save_album(trip_id: int, request: AlbumSaveRequest, db: Session = Depe
 
 
 @app.get("/api/trips/{trip_id}/albums", response_model=list[SavedAlbumSummary])
-async def list_saved_albums(trip_id: int, db: Session = Depends(get_db)):
+async def list_saved_albums(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
     import json
     albums = db.query(SavedAlbum).filter(SavedAlbum.trip_id == trip_id).order_by(SavedAlbum.created_at.desc()).all()
     result = []
@@ -1008,11 +1197,13 @@ async def list_saved_albums(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/albums/{album_id}", response_model=SavedAlbumFull)
-async def get_saved_album(album_id: int, db: Session = Depends(get_db)):
+async def get_saved_album(album_id: int, request: Request, db: Session = Depends(get_db)):
     import json
     album = db.query(SavedAlbum).filter(SavedAlbum.id == album_id).first()
     if not album:
         raise HTTPException(status_code=404, detail="Album non trouvé")
+    if not auth.can_access_trip(db, auth.get_session(request), album.trip_id):
+        raise HTTPException(status_code=401, detail="Accès non autorisé")
 
     photo_ids = json.loads(album.photo_ids_json)
     id_order = {pid: idx for idx, pid in enumerate(photo_ids)}
@@ -1029,7 +1220,7 @@ async def get_saved_album(album_id: int, db: Session = Depends(get_db)):
 
 
 @app.delete("/api/albums/{album_id}")
-async def delete_saved_album(album_id: int, db: Session = Depends(get_db)):
+async def delete_saved_album(album_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     album = db.query(SavedAlbum).filter(SavedAlbum.id == album_id).first()
     if not album:
         raise HTTPException(status_code=404, detail="Album non trouvé")
@@ -1041,7 +1232,7 @@ async def delete_saved_album(album_id: int, db: Session = Depends(get_db)):
 # ── People & Faces ──────────────────────────────────────
 
 @app.get("/api/trips/{trip_id}/people", response_model=list[PersonOut])
-async def list_people(trip_id: int, db: Session = Depends(get_db)):
+async def list_people(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     people = db.query(Person).filter(Person.trip_id == trip_id).order_by(Person.name).all()
     result = []
     for person in people:
@@ -1057,7 +1248,7 @@ async def list_people(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/trips/{trip_id}/people", response_model=PersonOut)
-async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depends(get_db)):
+async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
@@ -1073,7 +1264,7 @@ async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depen
 
 
 @app.put("/api/people/{person_id}", response_model=PersonOut)
-async def update_person(person_id: int, payload: PersonCreate, db: Session = Depends(get_db)):
+async def update_person(person_id: int, payload: PersonCreate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     person = db.query(Person).filter(Person.id == person_id).first()
     if not person:
         raise HTTPException(status_code=404, detail="Personne non trouvée")
@@ -1093,7 +1284,7 @@ async def update_person(person_id: int, payload: PersonCreate, db: Session = Dep
 
 
 @app.delete("/api/people/{person_id}")
-async def delete_person(person_id: int, db: Session = Depends(get_db)):
+async def delete_person(person_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     person = db.query(Person).filter(Person.id == person_id).first()
     if not person:
         raise HTTPException(status_code=404, detail="Personne non trouvée")
@@ -1104,7 +1295,7 @@ async def delete_person(person_id: int, db: Session = Depends(get_db)):
 
 
 @app.post("/api/people/{person_id}/assign")
-async def assign_faces_to_person(person_id: int, request: AssignFacesRequest, db: Session = Depends(get_db)):
+async def assign_faces_to_person(person_id: int, request: AssignFacesRequest, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     person = db.query(Person).filter(Person.id == person_id).first()
     if not person:
         raise HTTPException(status_code=404, detail="Personne non trouvée")
@@ -1114,7 +1305,7 @@ async def assign_faces_to_person(person_id: int, request: AssignFacesRequest, db
 
 
 @app.get("/api/trips/{trip_id}/faces/unidentified", response_model=list[FaceGroupOut])
-async def list_unidentified_faces(trip_id: int, db: Session = Depends(get_db)):
+async def list_unidentified_faces(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     photo_ids = [p.id for p in db.query(Photo.id).filter(Photo.trip_id == trip_id).all()]
     if not photo_ids:
         return []
@@ -1140,7 +1331,7 @@ async def list_unidentified_faces(trip_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/api/photos/{photo_id}/faces", response_model=list[FaceOut])
-async def get_photo_faces(photo_id: int, db: Session = Depends(get_db)):
+async def get_photo_faces(photo_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     faces = db.query(Face).filter(Face.photo_id == photo_id).all()
     result = []
     for f in faces:

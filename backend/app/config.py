@@ -19,6 +19,22 @@ class Settings(BaseSettings):
     claude_model: str = "claude-sonnet-4-20250514"
     face_similarity_threshold: float = 0.4
 
+    # ── Auth / access control ────────────────────────────
+    # Single owner password (plaintext, read from env). Empty = login disabled
+    # and the API stays locked (no one can authenticate).
+    admin_password: str = ""
+    # HMAC key for signing session cookies. Empty -> a persistent key is
+    # generated under data/.secret_key on first boot (see auth.py).
+    secret_key: str = ""
+    # Set True when served over HTTPS (e.g. behind a Cloudflare Tunnel) so the
+    # session cookie carries the Secure flag. Keep False for plain-http local dev.
+    cookie_secure: bool = False
+    # Owner session lifetime and visitor (share) session lifetime, in seconds.
+    session_max_age: int = 60 * 60 * 24 * 14   # 14 days
+    share_session_max_age: int = 60 * 60 * 24 * 7  # 7 days
+    # Extra CORS origins (comma-separated), appended to the localhost dev origins.
+    cors_origins: str = ""
+
     model_config = {"env_file": ".env"}
 
 

@@ -11,9 +11,17 @@ Travel Tracker: a self-hosted, multi-trip photo journal. Photos are uploaded per
 Everything runs through Docker Compose. There is no separate local dev tooling expected.
 
 ```bash
-cp .env.example .env          # set ANTHROPIC_API_KEY, optionally AI_PROVIDER/OLLAMA_*
+cp .env.example .env          # set ANTHROPIC_API_KEY and ADMIN_PASSWORD (required to log in), optionally AI_PROVIDER/OLLAMA_*
 docker compose up -d --build  # frontend :5173, backend :8000
 ```
+
+`ADMIN_PASSWORD` is **required**: with it empty, login is disabled and the whole
+site stays locked. New auth/share env vars (`ADMIN_PASSWORD`, `SECRET_KEY`,
+`COOKIE_SECURE`, `CORS_ORIGINS`) must be listed in both `.env` **and** the
+backend `environment:` block in `docker-compose.yml` to reach the container.
+Set `COOKIE_SECURE=true` when serving over HTTPS (e.g. behind a Cloudflare
+Tunnel that must route `/`, `/api`, `/photos`, `/thumbnails`, `/face_crops` to
+the right service so the session cookie stays same-origin).
 
 - Frontend dev server (Vite, HMR) and backend (uvicorn) both run inside containers; edits hot-reload.
 - Backend creates tables and runs an ad-hoc SQLite migration on startup (`_run_migration` in `main.py`) — no Alembic. Schema changes to existing tables must be added there as `ALTER TABLE ... ADD COLUMN` guards.
@@ -25,10 +33,22 @@ There is no test suite, linter config, or CI in this repo. Frontend type-checkin
 
 ### Backend (`backend/app/`) — FastAPI + SQLAlchemy 2.0 + SQLite
 
-- `main.py` — all HTTP routes (no router split). Endpoints are scoped by trip: `/api/trips/{trip_id}/...`. Mounts `/photos`, `/thumbnails`, `/face_crops` as static dirs.
-- `models.py` — `Trip` → (`Photo`, `DaySummary`, `Person`, `SavedAlbum`); `Photo` → `Face`; `Face` → `Person` (nullable, `SET NULL`). Face embeddings stored as raw `LargeBinary`.
+- `main.py` — all HTTP routes (no router split). Endpoints are scoped by trip: `/api/trips/{trip_id}/...`. Serves `/photos/{filename}`, `/thumbnails/{filename}`, `/face_crops/{filename}` through **authenticated route handlers** (not open static mounts) — see Access control below.
+- `models.py` — `Trip` → (`Photo`, `DaySummary`, `Person`, `SavedAlbum`, `TripShare`); `Photo` → `Face`; `Face` → `Person` (nullable, `SET NULL`). Face embeddings stored as raw `LargeBinary`.
+- `auth.py` — access control. Stdlib-only (no crypto deps): HMAC-signed cookie sessions, `scrypt` password hashing. Dependencies `require_admin` and `require_trip_access`.
 - `config.py` — `settings` singleton (pydantic-settings, env-driven). `ai_provider` / `ollama_*` are **mutable at runtime** via `PATCH /api/settings`, so they are not pure config.
 - `services/` — `ai_analyzer` (LLM), `face_detection` (InsightFace), `geocoding` (Nominatim), `exif`, `photos` (save + thumbnail).
+
+### Access control (`auth.py`)
+
+Two session kinds, both carried in one HMAC-signed HttpOnly cookie (`mn_session`):
+
+- **owner** — single password (`ADMIN_PASSWORD`), full read/write. Dependency: `require_admin`.
+- **visitor** — unlocks a per-trip **share link** (`TripShare`: secret token, optional password, optional expiry, revocable). Read-only access to that trip only. The cookie stores share **ids**, re-validated against the DB on every request, so revoking/expiring a link cuts access immediately — even for already-unlocked visitors.
+
+`require_trip_access` (owner OR valid share for the path's `trip_id`) gates trip reads: get trip, photos, days, stats, saved albums. Everything that mutates, plus settings and **all people/face data** (faces are never exposed through shares), is `require_admin`. Media handlers resolve `filename → photo → trip` and apply the same check; `face_crops` is owner-only. Public, unauthenticated routes: `/api/health`, `/api/auth/*`, `GET /api/shares/{token}`, `POST /api/shares/{token}/unlock`.
+
+Frontend: `Root.tsx` chooses between the share view (`/s/<token>`, no account), the `Login` screen, and the owner `App`. Share links are managed from the trip header (`ShareManager`). A 401 from any call broadcasts `mn-unauthorized`, dropping back to login.
 
 **Photo processing is async and queued.** Upload (`POST .../photos/upload`) only saves the file + EXIF + reverse-geocode, sets `processing_status="pending"`, and enqueues the photo id on a module-level `asyncio.Queue`. A single background worker (`_photo_processing_worker`, started in the `startup` hook) drains it one photo at a time: AI analysis → forward-geocode the location guess if no GPS → face detection. On startup, photos still `pending`/`processing` are re-queued. The frontend polls `GET .../photos/processing-status` every 3s to reflect progress.
 

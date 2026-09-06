@@ -623,7 +623,7 @@ export default function Album({ tripId, totalPhotos, onPhotoClick }: Props) {
                 {album.photos.length} photographies
               </p>
               <p className="text-[11px] text-stone-300 tracking-[0.15em] uppercase">
-                Généré par Travel Tracker
+                Généré par myNautilus
               </p>
             </div>
           </div>

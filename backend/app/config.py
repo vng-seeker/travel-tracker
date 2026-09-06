@@ -12,9 +12,23 @@ class Settings(BaseSettings):
     database_url: str = "sqlite:///./data/travel_tracker.db"
     photo_storage_path: str = "./data/photos"
     thumbnail_storage_path: str = "./data/thumbnails"
+    web_storage_path: str = "./data/photos_web"
     face_crop_path: str = "./data/face_crops"
-    max_file_size: int = 20 * 1024 * 1024  # 20 MB
+    download_storage_path: str = "./data/downloads"
+    zip_staging_path: str = "./data/zip_staging"
+    upload_staging_path: str = "./data/upload_staging"
+    max_file_size: int = 50 * 1024 * 1024  # 50 MB per photo (RAW from a phone can exceed 20)
+    max_zip_size: int = 20 * 1024 * 1024 * 1024  # 20 GB per zip — Gaëlle's wedding can be large
+    # Chunk size for resumable uploads. 10 MB keeps each PATCH well under
+    # Cloudflare's ~100s per-request timeout even on slow consumer uplinks
+    # (1 Mbps ≈ 80s for 10 MB). Bigger chunks = fewer round-trips but more
+    # exposure to a single mid-stream disconnect aborting the chunk.
+    upload_chunk_size: int = 10 * 1024 * 1024
+    # Drop unfinished upload sessions older than this many hours.
+    upload_ttl_hours: int = 48
     thumbnail_width: int = 400
+    web_max_width: int = 1920
+    web_quality: int = 85
     face_crop_size: int = 160
     claude_model: str = "claude-sonnet-4-20250514"
     face_similarity_threshold: float = 0.4
@@ -42,4 +56,8 @@ settings = Settings()
 
 Path(settings.photo_storage_path).mkdir(parents=True, exist_ok=True)
 Path(settings.thumbnail_storage_path).mkdir(parents=True, exist_ok=True)
+Path(settings.web_storage_path).mkdir(parents=True, exist_ok=True)
 Path(settings.face_crop_path).mkdir(parents=True, exist_ok=True)
+Path(settings.download_storage_path).mkdir(parents=True, exist_ok=True)
+Path(settings.zip_staging_path).mkdir(parents=True, exist_ok=True)
+Path(settings.upload_staging_path).mkdir(parents=True, exist_ok=True)

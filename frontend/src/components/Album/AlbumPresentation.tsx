@@ -53,8 +53,10 @@ const KENBURNS_VARIANTS = [
 
 // Show the whole photo (object-contain) over a blurred fill of the same image,
 // so nothing is cropped. The Ken Burns motion stays on the blurred fill only.
-function FramedImage({ filename, kb, alt = "" }: { filename: string; kb: string; alt?: string }) {
-  const src = `/photos/${filename}`;
+// Use the web-size rendition (≈1920px) for the slideshow: plenty for a screen,
+// and it works for read-only visitors who can't fetch originals.
+function FramedImage({ photo, kb, alt = "" }: { photo: Photo; kb: string; alt?: string }) {
+  const src = photo.web_path ? `/photos_web/${photo.web_path}` : `/photos/${photo.filename}`;
   return (
     <div className="absolute inset-0 overflow-hidden bg-black">
       <img
@@ -174,7 +176,7 @@ export default function AlbumPresentation({
           <div className="absolute inset-0 flex flex-col items-center justify-center">
             {photos[0] && (
               <div className="absolute inset-0">
-                <FramedImage filename={photos[0].filename} kb={kb} />
+                <FramedImage photo={photos[0]} kb={kb} />
                 <div className="absolute inset-0 bg-black/60" />
               </div>
             )}
@@ -200,7 +202,7 @@ export default function AlbumPresentation({
         {/* ── PHOTO ── */}
         {slide.type === "photo" && slide.photo && (
           <div className="absolute inset-0">
-            <FramedImage filename={slide.photo.filename} kb={kb} alt={slide.photo.original_name} />
+            <FramedImage photo={slide.photo} kb={kb} alt={slide.photo.original_name} />
             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/5 to-black/20 pointer-events-none" />
 
             <div className="absolute bottom-0 left-0 right-0 p-8 md:p-12 lg:p-16 pres-text-reveal">
@@ -258,7 +260,7 @@ export default function AlbumPresentation({
               </p>
               <div className="w-20 h-px bg-white/20 mx-auto mt-8" />
               <p className="text-white/15 text-xs mt-8 tracking-wider">
-                Travel Tracker
+                myNautilus
               </p>
             </div>
           </div>

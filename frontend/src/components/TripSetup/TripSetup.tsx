@@ -75,6 +75,21 @@ export default function TripSetup({ trip, onComplete, onBack }: TripSetupProps) 
   const [aiContext, setAiContext] = useState(trip?.ai_context || "");
   const [language, setLanguage] = useState(trip?.language || "fr");
 
+  // Step 3: displayed menus + default landing view (admin + visitors)
+  const [enabledViews, setEnabledViews] = useState<string[]>(
+    trip?.enabled_views ?? ["map", "timeline", "album", "folders", "people"]
+  );
+  const [defaultView, setDefaultView] = useState<string>(trip?.default_view || "timeline");
+
+  useEffect(() => {
+    if (enabledViews.length && !enabledViews.includes(defaultView)) {
+      setDefaultView(enabledViews[0]);
+    }
+  }, [enabledViews, defaultView]);
+
+  const toggleView = (id: string) =>
+    setEnabledViews((prev) => (prev.includes(id) ? prev.filter((v) => v !== id) : [...prev, id]));
+
   const fetchPeople = useCallback(async () => {
     if (!trip) return;
     setLoadingPeople(true);
@@ -138,6 +153,8 @@ export default function TripSetup({ trip, onComplete, onBack }: TripSetupProps) 
         travel_style: travelStyle || null,
         ai_context: aiContext.trim() || null,
         language,
+        enabled_views: enabledViews,
+        default_view: defaultView,
       };
 
       if (isEdit && trip) {
@@ -208,7 +225,7 @@ export default function TripSetup({ trip, onComplete, onBack }: TripSetupProps) 
             <span className="text-sm font-medium">Retour</span>
           </button>
           <h1 className="text-lg font-bold text-stone-800">
-            {isEdit ? "Configurer le voyage" : "Nouveau voyage"}
+            {isEdit ? "Configurer le dossier" : "Nouveau dossier"}
           </h1>
           <div className="w-20" />
         </div>
@@ -507,6 +524,52 @@ export default function TripSetup({ trip, onComplete, onBack }: TripSetupProps) 
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            {/* Displayed menus + default view */}
+            <div className="bg-white rounded-2xl border border-stone-200 p-6 space-y-5">
+              <div>
+                <h3 className="text-base font-semibold text-stone-800">Affichage</h3>
+                <p className="text-stone-500 text-sm">
+                  Menus affichés (pour vous et les visiteurs) et page d'accueil par défaut.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {[
+                  { id: "map", label: "Carte" },
+                  { id: "timeline", label: "Journal" },
+                  { id: "album", label: "Album" },
+                  { id: "folders", label: "Dossiers" },
+                  { id: "people", label: "Personnes (admin)" },
+                ].map((v) => {
+                  const on = enabledViews.includes(v.id);
+                  return (
+                    <button
+                      key={v.id}
+                      onClick={() => toggleView(v.id)}
+                      className={`px-4 py-2 rounded-xl text-sm font-medium border-2 transition-all ${
+                        on ? "border-amber-400 bg-amber-50 text-amber-800" : "border-stone-200 bg-white text-stone-500 hover:border-stone-300"
+                      }`}
+                    >
+                      {on ? "✓ " : ""}{v.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-stone-700 mb-1.5">Page par défaut</label>
+                <select
+                  value={defaultView}
+                  onChange={(e) => setDefaultView(e.target.value)}
+                  className="px-4 py-2 border border-stone-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-amber-300"
+                >
+                  {enabledViews.map((id) => (
+                    <option key={id} value={id}>
+                      {({ map: "Carte", timeline: "Journal", album: "Album", folders: "Dossiers", people: "Personnes" } as Record<string, string>)[id] ?? id}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           </div>

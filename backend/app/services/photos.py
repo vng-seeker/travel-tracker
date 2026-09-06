@@ -53,3 +53,27 @@ def generate_thumbnail(photo_filename: str) -> str:
     img.save(dest, "JPEG", quality=85)
 
     return thumb_name
+
+
+def generate_web_version(photo_filename: str) -> str:
+    """Generate a downscaled JPEG for fast download (longest side ≤ web_max_width).
+
+    If the original is already smaller than the cap, we still re-encode to keep
+    a predictable JPEG that strips heavy metadata. Returned filename is stored
+    in Photo.web_path and served via /photos_web/{filename}.
+    """
+    source = Path(settings.photo_storage_path) / photo_filename
+    web_name = f"web_{Path(photo_filename).stem}.jpg"
+    dest = Path(settings.web_storage_path) / web_name
+
+    img = Image.open(source)
+    img = img.convert("RGB")
+
+    max_side = max(img.width, img.height)
+    if max_side > settings.web_max_width:
+        ratio = settings.web_max_width / max_side
+        new_size = (int(img.width * ratio), int(img.height * ratio))
+        img = img.resize(new_size, Image.LANCZOS)
+
+    img.save(dest, "JPEG", quality=settings.web_quality, optimize=True)
+    return web_name

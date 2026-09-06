@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
-import { X, Link2, Copy, Check, Trash2, Loader2, Plus } from "lucide-react";
+import { X, Link2, Copy, Check, Trash2, Loader2, Plus, Download, Eye } from "lucide-react";
 import api from "../../api/client";
-import type { Share } from "../../types";
+import type { Share, Folder } from "../../types";
+import { buildFolderTree } from "../../utils/folderTree";
 
 function shareUrl(token: string): string {
   return `${window.location.origin}/s/${token}`;
@@ -10,10 +11,12 @@ function shareUrl(token: string): string {
 export default function ShareManager({
   tripId,
   tripName,
+  folders,
   onClose,
 }: {
   tripId: number;
   tripName: string;
+  folders: Folder[];
   onClose: () => void;
 }) {
   const [shares, setShares] = useState<Share[]>([]);
@@ -25,6 +28,9 @@ export default function ShareManager({
   const [label, setLabel] = useState("");
   const [password, setPassword] = useState("");
   const [expiresInDays, setExpiresInDays] = useState("");
+  const [scopeAll, setScopeAll] = useState(true);
+  const [selectedFolderIds, setSelectedFolderIds] = useState<Set<number>>(new Set());
+  const [canDownload, setCanDownload] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -42,18 +48,33 @@ export default function ShareManager({
     load();
   }, [load]);
 
+  const toggleFolder = (id: number) => {
+    setSelectedFolderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!scopeAll && selectedFolderIds.size === 0) return;
     setCreating(true);
     try {
       await api.post(`/api/trips/${tripId}/shares`, {
         label: label.trim() || null,
         password: password || null,
         expires_in_days: expiresInDays ? parseInt(expiresInDays, 10) : null,
+        can_download: canDownload,
+        folder_ids: scopeAll ? null : [...selectedFolderIds],
       });
       setLabel("");
       setPassword("");
       setExpiresInDays("");
+      setScopeAll(true);
+      setSelectedFolderIds(new Set());
+      setCanDownload(false);
       await load();
     } finally {
       setCreating(false);
@@ -90,8 +111,9 @@ export default function ShareManager({
 
         <div className="p-6 space-y-6">
           <p className="text-sm text-stone-500">
-            Crée un lien secret en lecture seule. Toute personne ayant le lien (et le mot de passe, s'il y en a un)
-            pourra voir ce voyage, sans compte. Les visages et la gestion restent privés.
+            Crée un lien secret. Toute personne ayant le lien (et le mot de passe, s'il y en a un)
+            pourra voir le contenu autorisé, sans compte. Choisissez la portée (tout l'évènement ou
+            certains dossiers) et si le téléchargement est permis. Les visages et la gestion restent privés.
           </p>
 
           {/* Create form */}
@@ -128,9 +150,76 @@ export default function ShareManager({
                 />
               </div>
             </div>
+
+            {/* Scope: whole event or specific folders */}
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-stone-500">Portée</label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setScopeAll(true)}
+                  className={`flex-1 px-3 py-1.5 rounded-lg text-sm border ${
+                    scopeAll ? "bg-vietnam-red text-white border-vietnam-red" : "bg-white text-stone-600 border-stone-200"
+                  }`}
+                >
+                  Tout l'évènement
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScopeAll(false)}
+                  disabled={folders.length === 0}
+                  className={`flex-1 px-3 py-1.5 rounded-lg text-sm border disabled:opacity-40 ${
+                    !scopeAll ? "bg-vietnam-red text-white border-vietnam-red" : "bg-white text-stone-600 border-stone-200"
+                  }`}
+                >
+                  Dossiers choisis
+                </button>
+              </div>
+              {!scopeAll && (
+                <div className="pt-1 space-y-0.5 max-h-48 overflow-y-auto">
+                  <p className="text-[11px] text-stone-400">
+                    Cocher un dossier inclut automatiquement ses sous-dossiers.
+                  </p>
+                  {buildFolderTree(folders).map((f) => {
+                    const sel = selectedFolderIds.has(f.id);
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => toggleFolder(f.id)}
+                        style={{ paddingLeft: 8 + f.depth * 16 }}
+                        className={`w-full flex items-center gap-1.5 pr-2 py-1 rounded-lg text-xs text-left ${
+                          sel ? "bg-vietnam-red/10 text-vietnam-red" : "text-stone-600 hover:bg-stone-50"
+                        }`}
+                      >
+                        <span className={`w-3.5 h-3.5 rounded border flex items-center justify-center flex-shrink-0 ${sel ? "bg-vietnam-red border-vietnam-red text-white" : "border-stone-300 text-transparent"}`}>
+                          <Check size={10} />
+                        </span>
+                        {f.name}
+                      </button>
+                    );
+                  })}
+                  {selectedFolderIds.size === 0 && (
+                    <span className="text-[11px] text-amber-600">Sélectionnez au moins un dossier.</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Download permission */}
+            <label className="flex items-center gap-2 text-sm text-stone-600 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={canDownload}
+                onChange={(e) => setCanDownload(e.target.checked)}
+                className="rounded border-stone-300 text-vietnam-red focus:ring-vietnam-red"
+              />
+              Autoriser le téléchargement (sinon : lecture seule)
+            </label>
+
             <button
               type="submit"
-              disabled={creating}
+              disabled={creating || (!scopeAll && selectedFolderIds.size === 0)}
               className="flex items-center gap-2 bg-vietnam-red text-white text-sm font-medium px-4 py-2 rounded-lg hover:bg-vietnam-red/90 disabled:opacity-50"
             >
               {creating ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}
@@ -164,6 +253,20 @@ export default function ShareManager({
                               {expired ? "expiré" : `expire le ${new Date(s.expires_at).toLocaleDateString("fr-FR")}`}
                             </span>
                           )}
+                        </p>
+                        <p className="text-[11px] text-stone-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                          <span className="inline-flex items-center gap-1">
+                            {s.can_download ? <Download size={11} /> : <Eye size={11} />}
+                            {s.can_download ? "Téléchargement" : "Lecture seule"}
+                          </span>
+                          <span className="text-stone-300">·</span>
+                          <span>
+                            {s.scope_all
+                              ? "tout l'évènement"
+                              : s.folder_names.length
+                                ? `dossiers : ${s.folder_names.join(", ")}`
+                                : "aucun dossier"}
+                          </span>
                         </p>
                       </div>
                       <button

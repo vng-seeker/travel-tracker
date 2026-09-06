@@ -1,5 +1,5 @@
 from datetime import datetime, date
-from pydantic import BaseModel, constr
+from pydantic import BaseModel, constr, field_validator
 
 
 class TripCreate(BaseModel):
@@ -10,6 +10,8 @@ class TripCreate(BaseModel):
     travel_style: str | None = None
     ai_context: str | None = None
     language: str = "fr"
+    enabled_views: list[str] | None = None
+    default_view: str | None = None
 
 
 class TripUpdate(BaseModel):
@@ -25,6 +27,8 @@ class TripUpdate(BaseModel):
     center_lng: float | None = None
     center_zoom: int | None = None
     cover_photo_id: int | None = None
+    enabled_views: list[str] | None = None
+    default_view: str | None = None
 
 
 class TripOut(BaseModel):
@@ -41,6 +45,8 @@ class TripOut(BaseModel):
     center_lng: float
     center_zoom: int
     cover_photo_id: int | None
+    enabled_views: list[str] = []
+    default_view: str = "timeline"
     created_at: datetime
     photo_count: int = 0
     date_range_start: str | None = None
@@ -48,10 +54,19 @@ class TripOut(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("enabled_views", mode="before")
+    @classmethod
+    def _split_views(cls, v):
+        # Stored as a CSV string on the model; expose as a list.
+        if isinstance(v, str):
+            return [x for x in v.split(",") if x]
+        return v
+
 
 class PhotoOut(BaseModel):
     id: int
     trip_id: int | None
+    folder_id: int | None = None
     filename: str
     original_name: str
     taken_at: datetime | None
@@ -61,6 +76,7 @@ class PhotoOut(BaseModel):
     category: str | None
     ai_description: str | None
     thumbnail_path: str | None
+    web_path: str | None = None
     processing_status: str = "done"
     created_at: datetime
 
@@ -96,6 +112,50 @@ class DaySummaryOut(BaseModel):
 
 class BulkDeleteRequest(BaseModel):
     ids: list[int]
+
+
+# ── Folders ─────────────────────────────────────────────────
+
+class FolderCreate(BaseModel):
+    name: constr(min_length=1, max_length=255)
+    description: str | None = None
+    parent_id: int | None = None
+
+
+class FolderUpdate(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    position: int | None = None
+    parent_id: int | None = None
+
+
+class FolderOut(BaseModel):
+    id: int
+    trip_id: int
+    parent_id: int | None = None
+    name: str
+    description: str | None = None
+    position: int = 0
+    photo_count: int = 0
+    cover_thumbnail: str | None = None
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class PhotoMoveRequest(BaseModel):
+    ids: list[int]
+    folder_id: int | None = None  # None = unfile (move to trip root)
+
+
+class TripAccessOut(BaseModel):
+    """The current session's effective rights on a trip — drives the UI (which
+    folders to show, whether to offer downloads)."""
+    is_owner: bool
+    read_all: bool
+    download_all: bool
+    read_folders: list[int] = []
+    download_folders: list[int] = []
 
 
 class GenerateSummaryRequest(BaseModel):
@@ -213,18 +273,86 @@ class AppSettingsUpdate(BaseModel):
 # ── Auth & sharing ──────────────────────────────────────────
 
 class LoginRequest(BaseModel):
+    # `username` was added when we moved to multi-admin. Older clients (and the
+    # bootstrap path) still work with just a password — we then try the legacy
+    # "admin" user.
+    username: str | None = None
     password: str
 
 
 class SessionInfo(BaseModel):
     authenticated: bool = False
     role: str | None = None  # "admin" | "share" | None
+    username: str | None = None
+
+
+# ── User management (admin accounts) ────────────────────────
+
+class UserCreate(BaseModel):
+    username: constr(min_length=1, max_length=64)
+    password: constr(min_length=4, max_length=255)
+
+
+class UserPasswordUpdate(BaseModel):
+    password: constr(min_length=4, max_length=255)
+
+
+class UserOut(BaseModel):
+    id: int
+    username: str
+    created_at: datetime
+    last_login_at: datetime | None
+
+    model_config = {"from_attributes": True}
+
+
+# ── Trip downloads (pre-built archives) ─────────────────────
+
+class DownloadFormatStatus(BaseModel):
+    status: str  # idle | building | ready | error | stale
+    size: int | None = None
+    built_at: datetime | None = None
+    photo_count: int | None = None
+    available: bool = False  # convenience: "ready" or "stale" with a file on disk
+
+
+class TripDownloadsOut(BaseModel):
+    web: DownloadFormatStatus
+    original: DownloadFormatStatus
+
+
+class PrepareDownloadRequest(BaseModel):
+    format: str  # "web" | "original"
+
+
+# ── Resumable chunked uploads ──────────────────────────────
+
+class UploadInitRequest(BaseModel):
+    filename: constr(min_length=1, max_length=500)
+    total_size: int  # bytes
+    kind: str = "zip"  # only "zip" is supported for now
+    skip_ai: bool = False
+    folder_id: int | None = None
+
+
+class UploadStatus(BaseModel):
+    upload_id: str
+    filename: str
+    total_size: int
+    received: int
+    chunk_size: int
+    status: str  # in_progress | complete | failed
+    kind: str
+    skip_ai: bool
+    folder_id: int | None = None
 
 
 class ShareCreate(BaseModel):
     label: str | None = None
     password: str | None = None
     expires_in_days: int | None = None  # None = no expiry
+    can_download: bool = False
+    folder_ids: list[int] | None = None  # None/empty = whole event
 
 
 class ShareOut(BaseModel):
@@ -236,6 +364,10 @@ class ShareOut(BaseModel):
     has_password: bool
     expires_at: datetime | None
     revoked: bool
+    can_download: bool
+    scope_all: bool
+    folder_ids: list[int] = []
+    folder_names: list[str] = []
     created_at: datetime
     last_accessed_at: datetime | None
 

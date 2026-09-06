@@ -7,6 +7,19 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from .database import Base
 
 
+class User(Base):
+    """An admin account. Multiple admins can coexist; visitor access is still
+    handled separately via TripShare. The first admin is seeded on startup from
+    ADMIN_PASSWORD (username = "admin")."""
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
 class Trip(Base):
     __tablename__ = "trips"
 
@@ -23,17 +36,40 @@ class Trip(Base):
     center_lng: Mapped[float] = mapped_column(Float, default=0.0)
     center_zoom: Mapped[int] = mapped_column(Integer, default=6)
     cover_photo_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Which content menus are shown (CSV) and the default landing view. Applies
+    # to both the owner nav and the visitor (share) nav.
+    enabled_views: Mapped[str] = mapped_column(String(255), default="map,timeline,album,folders,people")
+    default_view: Mapped[str] = mapped_column(String(20), default="timeline")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    # Pre-built download archives. Each goes through: idle -> building -> ready
+    # (or error). "stale" means a new photo was added after the archive was
+    # built — it can still be downloaded, but the UI nudges admin to rebuild.
+    zip_original_status: Mapped[str] = mapped_column(String(20), default="idle")
+    zip_original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    zip_original_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    zip_original_built_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    zip_original_photo_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    zip_web_status: Mapped[str] = mapped_column(String(20), default="idle")
+    zip_web_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    zip_web_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    zip_web_built_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    zip_web_photo_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     photos: Mapped[list["Photo"]] = relationship("Photo", back_populates="trip", cascade="all, delete-orphan")
     summaries: Mapped[list["DaySummary"]] = relationship("DaySummary", back_populates="trip", cascade="all, delete-orphan")
     people: Mapped[list["Person"]] = relationship("Person", back_populates="trip", cascade="all, delete-orphan")
     saved_albums: Mapped[list["SavedAlbum"]] = relationship("SavedAlbum", back_populates="trip", cascade="all, delete-orphan")
     shares: Mapped[list["TripShare"]] = relationship("TripShare", back_populates="trip", cascade="all, delete-orphan")
+    folders: Mapped[list["Folder"]] = relationship("Folder", back_populates="trip", cascade="all, delete-orphan")
 
 
 class TripShare(Base):
-    """A secret, revocable, read-only share link for one trip."""
+    """A secret, revocable share link. Read-only by default; `can_download`
+    additionally grants archive downloads. Scope is either the whole trip
+    (`scope_all=True`) or a set of folders (`scope_all=False` + rows in
+    `share_folders`)."""
     __tablename__ = "trip_shares"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
@@ -43,10 +79,17 @@ class TripShare(Base):
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Whether visitors may download archives (originals/web ZIPs). Read-only when False.
+    can_download: Mapped[bool] = mapped_column(Boolean, default=False)
+    # True = whole event; False = limited to the folders in `share_folders`. Kept
+    # explicit so a folder-scoped link whose folders are later deleted grants
+    # nothing, instead of silently widening to the whole event.
+    scope_all: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_accessed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     trip: Mapped["Trip"] = relationship("Trip", back_populates="shares")
+    folders: Mapped[list["Folder"]] = relationship("Folder", secondary="share_folders")
 
     def is_valid(self) -> bool:
         if self.revoked:
@@ -56,11 +99,66 @@ class TripShare(Base):
         return True
 
 
+class Folder(Base):
+    """An organisational sub-container inside a trip. A photo belongs to at most
+    one folder (`Photo.folder_id`); unfiled photos stay at the trip root.
+
+    Carries the same pre-built download archive bookkeeping as Trip, so a folder
+    can be zipped (web/original) independently — see services/downloads.py."""
+    __tablename__ = "folders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    trip_id: Mapped[int] = mapped_column(Integer, ForeignKey("trips.id"), index=True)
+    parent_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("folders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    name: Mapped[str] = mapped_column(String(255))
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    zip_original_status: Mapped[str] = mapped_column(String(20), default="idle")
+    zip_original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    zip_original_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    zip_original_built_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    zip_original_photo_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    zip_web_status: Mapped[str] = mapped_column(String(20), default="idle")
+    zip_web_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    zip_web_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    zip_web_built_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    zip_web_photo_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    trip: Mapped["Trip"] = relationship("Trip", back_populates="folders")
+    photos: Mapped[list["Photo"]] = relationship("Photo", back_populates="folder")
+    parent: Mapped["Folder | None"] = relationship(
+        "Folder", remote_side="Folder.id", back_populates="children"
+    )
+    children: Mapped[list["Folder"]] = relationship(
+        "Folder", back_populates="parent", overlaps="parent"
+    )
+
+
+class ShareFolder(Base):
+    """Join table scoping a folder-limited share to specific folders."""
+    __tablename__ = "share_folders"
+
+    share_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("trip_shares.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    folder_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("folders.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+
+
 class Photo(Base):
     __tablename__ = "photos"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     trip_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("trips.id"), nullable=True, index=True)
+    folder_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("folders.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     filename: Mapped[str] = mapped_column(String(255), unique=True)
     original_name: Mapped[str] = mapped_column(String(255))
     taken_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -70,10 +168,14 @@ class Photo(Base):
     category: Mapped[str | None] = mapped_column(String(100), nullable=True)
     ai_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     thumbnail_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    # Web-friendly downscaled JPEG (≈1920px longest side) for fast viewer
+    # downloads. Generated alongside the thumbnail at upload time.
+    web_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     processing_status: Mapped[str] = mapped_column(String(20), default="done")
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     trip: Mapped["Trip | None"] = relationship("Trip", back_populates="photos")
+    folder: Mapped["Folder | None"] = relationship("Folder", back_populates="photos")
     faces: Mapped[list["Face"]] = relationship("Face", back_populates="photo", cascade="all, delete-orphan")
 
 
@@ -117,6 +219,31 @@ class Person(Base):
 
     trip: Mapped["Trip"] = relationship("Trip", back_populates="people")
     faces: Mapped[list["Face"]] = relationship("Face", back_populates="person")
+
+
+class Upload(Base):
+    """Chunked-upload session for files too large for a single HTTP request
+    through Cloudflare (~100 MB cap on Free/Pro). The client uploads ≤80 MB
+    chunks via PATCH; each chunk is appended to `temp_filename`. Once
+    `received == total_size`, the client calls `/finalize` which moves the
+    file to its final destination (e.g. zip_staging) and enqueues processing.
+
+    Sessions are abandoned automatically (cron) past `upload_ttl_hours`.
+    """
+    __tablename__ = "uploads"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    trip_id: Mapped[int] = mapped_column(Integer, ForeignKey("trips.id", ondelete="CASCADE"), index=True)
+    folder_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    filename: Mapped[str] = mapped_column(String(500))
+    total_size: Mapped[int] = mapped_column(Integer)
+    received: Mapped[int] = mapped_column(Integer, default=0)
+    temp_filename: Mapped[str] = mapped_column(String(500))
+    kind: Mapped[str] = mapped_column(String(20), default="zip")
+    skip_ai: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(20), default="in_progress")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
 
 class Face(Base):

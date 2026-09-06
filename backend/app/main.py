@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import shutil
 from collections import OrderedDict, defaultdict
 from datetime import date, datetime
 from pathlib import Path
@@ -15,33 +16,43 @@ import secrets
 
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
-from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare
+from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare, User, Upload, Folder, ShareFolder
 from . import auth
 from .schemas import (
     TripCreate, TripUpdate, TripOut,
     PhotoOut, PhotoUploadResponse, PhotoUpdate,
     BulkDeleteRequest,
+    FolderCreate, FolderUpdate, FolderOut, PhotoMoveRequest, TripAccessOut,
     DaySummaryOut, DaySummaryUpdate, GenerateSummaryRequest, TripStatsOut,
     PersonCreate, PersonOut, FaceOut, AssignFacesRequest, FaceGroupOut,
     AlbumGenerateRequest, AlbumOut,
     AlbumSaveRequest, SavedAlbumSummary, SavedAlbumFull,
     AppSettingsOut, AppSettingsUpdate,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
+    UserCreate, UserPasswordUpdate, UserOut,
+    DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
+    UploadInitRequest, UploadStatus,
 )
-from .services.photos import validate_extension, save_photo, generate_thumbnail
+import uuid as _uuid
+from datetime import timedelta as _timedelta
+from .services.photos import validate_extension, save_photo, generate_thumbnail, generate_web_version
 from .services.exif import extract_metadata_from_bytes
 from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_album_selection, TripContext
 from .services.geocoding import reverse_geocode, forward_geocode, geocode_country
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
+from .services.zip_import import extract_and_ingest_zip
+from .services import downloads as downloads_svc
+from .services import folders as folders_svc
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 _processing_queue: asyncio.Queue = asyncio.Queue()
+_zip_queue: asyncio.Queue = asyncio.Queue()
 
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="Travel Tracker", version="2.0.0")
+app = FastAPI(title="myNautilus", version="2.1.0")
 
 _cors_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 _cors_origins += [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
@@ -72,30 +83,58 @@ def _safe_media_path(base_dir: str, filename: str) -> Path:
     return target
 
 
+# Cache authenticated media in the browser so a gallery doesn't re-request the
+# same thumbnails on every render. `private` = never cached by shared caches.
+_MEDIA_CACHE = {"Cache-Control": "private, max-age=86400"}
+
+
+def _authorize_media(request: Request, column, filename: str, need_download: bool = False) -> None:
+    """Look up the photo owning this media file and check access, using a
+    short-lived DB session that is released *before* the file is streamed.
+
+    This is critical: the file transfer can take seconds over the tunnel, and
+    holding a pooled connection for its whole duration exhausts the pool when a
+    gallery loads many images at once (QueuePool timeout -> 504 everywhere).
+
+    Access respects the share's folder scope. `need_download=True` requires the
+    download right (originals are effectively a download); read suffices for
+    thumbnails and the web-size renditions."""
+    db = SessionLocal()
+    try:
+        photo = db.query(Photo).filter(column == filename).first()
+        if not photo:
+            raise HTTPException(status_code=404, detail="Fichier non trouvé")
+        fa = auth.folder_access(db, auth.get_session(request), photo.trip_id)
+        allowed = fa.can_download_photo(photo.folder_id) if need_download else fa.can_read_photo(photo.folder_id)
+        if not allowed:
+            raise HTTPException(status_code=401, detail="Accès non autorisé")
+    finally:
+        db.close()
+
+
 @app.get("/photos/{filename}")
-async def serve_photo(filename: str, request: Request, db: Session = Depends(get_db)):
-    photo = db.query(Photo).filter(Photo.filename == filename).first()
-    if not photo:
-        raise HTTPException(status_code=404, detail="Photo non trouvée")
-    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
-        raise HTTPException(status_code=401, detail="Accès non autorisé")
-    return FileResponse(_safe_media_path(settings.photo_storage_path, filename))
+async def serve_photo(filename: str, request: Request):
+    # The original file is heavy and effectively a download → gate on download right.
+    _authorize_media(request, Photo.filename, filename, need_download=True)
+    return FileResponse(_safe_media_path(settings.photo_storage_path, filename), headers=_MEDIA_CACHE)
 
 
 @app.get("/thumbnails/{filename}")
-async def serve_thumbnail(filename: str, request: Request, db: Session = Depends(get_db)):
-    photo = db.query(Photo).filter(Photo.thumbnail_path == filename).first()
-    if not photo:
-        raise HTTPException(status_code=404, detail="Miniature non trouvée")
-    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
-        raise HTTPException(status_code=401, detail="Accès non autorisé")
-    return FileResponse(_safe_media_path(settings.thumbnail_storage_path, filename))
+async def serve_thumbnail(filename: str, request: Request):
+    _authorize_media(request, Photo.thumbnail_path, filename)
+    return FileResponse(_safe_media_path(settings.thumbnail_storage_path, filename), headers=_MEDIA_CACHE)
+
+
+@app.get("/photos_web/{filename}")
+async def serve_web_photo(filename: str, request: Request):
+    _authorize_media(request, Photo.web_path, filename)
+    return FileResponse(_safe_media_path(settings.web_storage_path, filename), headers=_MEDIA_CACHE)
 
 
 @app.get("/face_crops/{filename}")
 async def serve_face_crop(filename: str, _: dict = Depends(auth.require_admin)):
     # Facial recognition crops are owner-only; never exposed through shares.
-    return FileResponse(_safe_media_path(settings.face_crop_path, filename))
+    return FileResponse(_safe_media_path(settings.face_crop_path, filename), headers=_MEDIA_CACHE)
 
 
 def _run_migration():  # noqa: C901
@@ -139,6 +178,67 @@ def _run_migration():  # noqa: C901
                 conn.execute(text(sql))
                 logger.info("Added %s column to people", col)
 
+        # Photo: web-size download path
+        if "web_path" not in columns:
+            conn.execute(text("ALTER TABLE photos ADD COLUMN web_path VARCHAR(500)"))
+            logger.info("Added web_path column to photos")
+
+        # Photo: folder membership (folders + share_folders tables come from create_all)
+        if "folder_id" not in columns:
+            conn.execute(text("ALTER TABLE photos ADD COLUMN folder_id INTEGER REFERENCES folders(id)"))
+            logger.info("Added folder_id column to photos")
+
+        # Folder: nested-folder parent link (folders table already exists in prod)
+        result_folders = conn.execute(text("PRAGMA table_info(folders)"))
+        folder_cols = [row[1] for row in result_folders]
+        if folder_cols and "parent_id" not in folder_cols:
+            conn.execute(text("ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id)"))
+            logger.info("Added parent_id column to folders")
+
+        # Trip: configurable menus + default landing view
+        for col, sql in [
+            ("enabled_views", "ALTER TABLE trips ADD COLUMN enabled_views VARCHAR(255) DEFAULT 'map,timeline,album,folders,people'"),
+            ("default_view", "ALTER TABLE trips ADD COLUMN default_view VARCHAR(20) DEFAULT 'timeline'"),
+        ]:
+            if col not in trip_cols:
+                conn.execute(text(sql))
+                logger.info("Added %s column to trips", col)
+
+        # TripShare: per-link download right + scope flag
+        result_shares = conn.execute(text("PRAGMA table_info(trip_shares)"))
+        share_cols = [row[1] for row in result_shares]
+        for col, sql in [
+            ("can_download", "ALTER TABLE trip_shares ADD COLUMN can_download BOOLEAN DEFAULT 0"),
+            ("scope_all", "ALTER TABLE trip_shares ADD COLUMN scope_all BOOLEAN DEFAULT 1"),
+        ]:
+            if col not in share_cols:
+                conn.execute(text(sql))
+                logger.info("Added %s column to trip_shares", col)
+
+        # Upload: target folder carried to finalization
+        result_uploads = conn.execute(text("PRAGMA table_info(uploads)"))
+        upload_cols = [row[1] for row in result_uploads]
+        if upload_cols and "folder_id" not in upload_cols:
+            conn.execute(text("ALTER TABLE uploads ADD COLUMN folder_id INTEGER"))
+            logger.info("Added folder_id column to uploads")
+
+        # Trip: pre-built download archive bookkeeping
+        for col, sql in [
+            ("zip_original_status", "ALTER TABLE trips ADD COLUMN zip_original_status VARCHAR(20) DEFAULT 'idle'"),
+            ("zip_original_filename", "ALTER TABLE trips ADD COLUMN zip_original_filename VARCHAR(255)"),
+            ("zip_original_size", "ALTER TABLE trips ADD COLUMN zip_original_size INTEGER"),
+            ("zip_original_built_at", "ALTER TABLE trips ADD COLUMN zip_original_built_at DATETIME"),
+            ("zip_original_photo_count", "ALTER TABLE trips ADD COLUMN zip_original_photo_count INTEGER"),
+            ("zip_web_status", "ALTER TABLE trips ADD COLUMN zip_web_status VARCHAR(20) DEFAULT 'idle'"),
+            ("zip_web_filename", "ALTER TABLE trips ADD COLUMN zip_web_filename VARCHAR(255)"),
+            ("zip_web_size", "ALTER TABLE trips ADD COLUMN zip_web_size INTEGER"),
+            ("zip_web_built_at", "ALTER TABLE trips ADD COLUMN zip_web_built_at DATETIME"),
+            ("zip_web_photo_count", "ALTER TABLE trips ADD COLUMN zip_web_photo_count INTEGER"),
+        ]:
+            if col not in trip_cols:
+                conn.execute(text(sql))
+                logger.info("Added %s column to trips", col)
+
         conn.commit()
 
     with SessionLocal() as db:
@@ -175,7 +275,7 @@ async def _process_single_photo(photo_id: int):
                 if not photo.location_name:
                     photo.location_name = ai_result["location_guess"]
                 if not photo.latitude or not photo.longitude:
-                    lat, lng = await forward_geocode(ai_result["location_guess"], country)
+                    lat, lng = await forward_geocode(ai_result["location_guess"], trip.country if trip else None)
                     if lat and lng:
                         photo.latitude = lat
                         photo.longitude = lng
@@ -223,9 +323,56 @@ async def _photo_processing_worker():
             _processing_queue.task_done()
 
 
+async def _zip_worker():
+    """Drains uploaded ZIPs one at a time: extracts photos, ingests each via
+    the usual pipeline, then deletes the staging file."""
+    logger.info("ZIP extraction worker started")
+    while True:
+        job = await _zip_queue.get()
+        try:
+            res = await extract_and_ingest_zip(
+                zip_path=Path(job["zip_path"]),
+                trip_id=job["trip_id"],
+                skip_ai=job["skip_ai"],
+                db_factory=SessionLocal,
+                enqueue_for_ai=_processing_queue.put,
+                folder_id=job.get("folder_id"),
+            )
+            # Photo set has changed -> invalidate any pre-built archives (trip +
+            # every folder photos landed in, which also marks their ancestors).
+            with SessionLocal() as db:
+                trip = db.query(Trip).filter(Trip.id == job["trip_id"]).first()
+                if trip:
+                    downloads_svc.mark_stale(trip)
+                    db.commit()
+                touched = set(res.touched_folders) if res else set()
+                touched.add(job.get("folder_id"))
+                for fid in touched:
+                    _mark_folder_archives_stale(db, fid)
+        except Exception:
+            logger.exception("ZIP worker error for %s", job.get("zip_path"))
+        finally:
+            _zip_queue.task_done()
+
+
 @app.on_event("startup")
 async def on_startup():
     _run_migration()
+    # Seed the initial admin from ADMIN_PASSWORD (idempotent, see auth.py).
+    with SessionLocal() as db:
+        auth.seed_initial_admin(db)
+    # Backfill web-size renditions for photos uploaded before that pipeline existed.
+    _backfill_web_versions()
+    # Reset any archive jobs that were interrupted by a restart.
+    with SessionLocal() as db:
+        for model in (Trip, Folder):
+            db.query(model).filter(model.zip_original_status == "building").update(
+                {"zip_original_status": "error"}
+            )
+            db.query(model).filter(model.zip_web_status == "building").update(
+                {"zip_web_status": "error"}
+            )
+        db.commit()
     # Re-queue photos that were left pending/processing (e.g. after restart)
     with SessionLocal() as db:
         stuck = db.query(Photo).filter(Photo.processing_status.in_(["pending", "processing"])).all()
@@ -233,7 +380,71 @@ async def on_startup():
             await _processing_queue.put(p.id)
         if stuck:
             logger.info("Re-queued %d stuck photos for processing", len(stuck))
+    # Pick up any staged ZIPs that were uploaded but not yet processed.
+    staging = Path(settings.zip_staging_path)
+    if staging.exists():
+        for zf in staging.glob("*.zip"):
+            # Filename convention: trip-<id>-f<fid>-<token>[.skip_ai].zip (4 parts).
+            # Legacy files have 3 parts (trip-<id>-<token>) and no folder.
+            parts = zf.stem.split("-")
+            if len(parts) >= 2 and parts[0] == "trip":
+                try:
+                    trip_id = int(parts[1])
+                except ValueError:
+                    continue
+                folder_id: int | None = None
+                if len(parts) >= 4 and parts[2].startswith("f") and parts[2][1:].isdigit():
+                    folder_id = int(parts[2][1:]) or None
+                await _zip_queue.put({
+                    "zip_path": str(zf),
+                    "trip_id": trip_id,
+                    "skip_ai": ".skip_ai" in zf.name,
+                    "folder_id": folder_id,
+                })
     asyncio.create_task(_photo_processing_worker())
+    asyncio.create_task(_zip_worker())
+    # GC orphan/stale upload sessions periodically.
+    asyncio.create_task(_upload_gc_worker())
+
+
+async def _upload_gc_worker():
+    while True:
+        try:
+            _gc_stale_uploads()
+        except Exception:
+            logger.exception("Upload GC failure")
+        await asyncio.sleep(60 * 60)  # hourly
+
+
+def _backfill_web_versions() -> None:
+    """Generate the 1920px JPEG for any Photo that hasn't got one yet.
+
+    Cheap to call on every startup: it skips photos that already have
+    `web_path` set. Runs synchronously inside the startup hook so the API only
+    starts serving once every photo is downloadable.
+    """
+    with SessionLocal() as db:
+        missing = db.query(Photo).filter(Photo.web_path.is_(None)).all()
+    if not missing:
+        return
+    logger.info("Backfilling web-size versions for %d photo(s)…", len(missing))
+    failed = 0
+    for p in missing:
+        src = Path(settings.photo_storage_path) / p.filename
+        if not src.is_file():
+            failed += 1
+            continue
+        try:
+            web_name = generate_web_version(p.filename)
+            with SessionLocal() as db:
+                photo = db.query(Photo).filter(Photo.id == p.id).first()
+                if photo:
+                    photo.web_path = web_name
+                    db.commit()
+        except Exception:
+            logger.exception("Failed to build web version for photo %d", p.id)
+            failed += 1
+    logger.info("Web-size backfill done (failed: %d)", failed)
 
 
 # ── Health ──────────────────────────────────────────────
@@ -246,13 +457,25 @@ async def health():
 # ── Auth (owner login) ───────────────────────────────────
 
 @app.post("/api/auth/login", response_model=SessionInfo)
-async def login(payload: LoginRequest, response: Response):
-    if not settings.admin_password:
-        raise HTTPException(status_code=503, detail="Aucun mot de passe administrateur n'est configuré (ADMIN_PASSWORD).")
-    if not auth.verify_admin_password(payload.password):
-        raise HTTPException(status_code=401, detail="Mot de passe incorrect")
-    auth.login_owner(response)
-    return SessionInfo(authenticated=True, role="admin")
+async def login(payload: LoginRequest, response: Response, db: Session = Depends(get_db)):
+    # When the user table is empty (very fresh install) refuse the request
+    # rather than locking everyone out: the operator must set ADMIN_PASSWORD
+    # in the env so the startup seed creates the first user.
+    user_count = db.query(func.count(User.id)).scalar() or 0
+    if user_count == 0:
+        raise HTTPException(
+            status_code=503,
+            detail="Aucun compte administrateur configuré. Définissez ADMIN_PASSWORD puis redémarrez le service.",
+        )
+    # Default username = "admin" so existing single-password clients still work.
+    username = (payload.username or "admin").strip().lower()
+    user = auth.verify_user_credentials(db, username, payload.password)
+    if not user:
+        raise HTTPException(status_code=401, detail="Identifiants incorrects")
+    user.last_login_at = datetime.utcnow()
+    db.commit()
+    auth.login_owner(response, username=user.username)
+    return SessionInfo(authenticated=True, role="admin", username=user.username)
 
 
 @app.post("/api/auth/logout")
@@ -265,15 +488,82 @@ async def logout(response: Response):
 async def session_info(request: Request):
     session = auth.get_session(request)
     if auth.is_admin(session):
-        return SessionInfo(authenticated=True, role="admin")
+        return SessionInfo(authenticated=True, role="admin", username=session.get("user"))
     if session.get("shares"):
         return SessionInfo(authenticated=True, role="share")
     return SessionInfo(authenticated=False, role=None)
 
 
+# ── Admin user management ────────────────────────────────
+
+def _normalize_username(name: str) -> str:
+    return name.strip().lower()
+
+
+@app.get("/api/users", response_model=list[UserOut])
+async def list_users(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return [UserOut.model_validate(u) for u in db.query(User).order_by(User.created_at.asc()).all()]
+
+
+@app.post("/api/users", response_model=UserOut)
+async def create_user(
+    payload: UserCreate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    username = _normalize_username(payload.username)
+    if not username:
+        raise HTTPException(status_code=400, detail="Nom d'utilisateur invalide")
+    if db.query(User).filter(User.username == username).first():
+        raise HTTPException(status_code=409, detail="Cet utilisateur existe déjà")
+    user = User(username=username, password_hash=auth.hash_password(payload.password))
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return UserOut.model_validate(user)
+
+
+@app.patch("/api/users/{user_id}/password", response_model=UserOut)
+async def reset_user_password(
+    user_id: int,
+    payload: UserPasswordUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
+    user.password_hash = auth.hash_password(payload.password)
+    db.commit()
+    db.refresh(user)
+    return UserOut.model_validate(user)
+
+
+@app.delete("/api/users/{user_id}")
+async def delete_user(
+    user_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    session: dict = Depends(auth.require_admin),
+):
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
+    # Don't let an admin lock everyone out (themselves included).
+    remaining = db.query(func.count(User.id)).filter(User.id != user_id).scalar() or 0
+    if remaining == 0:
+        raise HTTPException(status_code=400, detail="Impossible de supprimer le dernier administrateur")
+    if session.get("user") == user.username:
+        raise HTTPException(status_code=400, detail="Vous ne pouvez pas supprimer votre propre compte")
+    db.delete(user)
+    db.commit()
+    return {"message": f"Utilisateur '{user.username}' supprimé"}
+
+
 # ── Share links ──────────────────────────────────────────
 
 def _share_out(share: TripShare) -> ShareOut:
+    folders = list(share.folders)
     return ShareOut(
         id=share.id,
         trip_id=share.trip_id,
@@ -282,6 +572,10 @@ def _share_out(share: TripShare) -> ShareOut:
         has_password=bool(share.password_hash),
         expires_at=share.expires_at,
         revoked=share.revoked,
+        can_download=share.can_download,
+        scope_all=share.scope_all,
+        folder_ids=[f.id for f in folders],
+        folder_names=[f.name for f in folders],
         created_at=share.created_at,
         last_accessed_at=share.last_accessed_at,
     )
@@ -297,6 +591,16 @@ async def create_share(
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
+
+    folder_ids = payload.folder_ids or []
+    folders: list[Folder] = []
+    if folder_ids:
+        folders = db.query(Folder).filter(
+            Folder.id.in_(folder_ids), Folder.trip_id == trip_id
+        ).all()
+        if len(folders) != len(set(folder_ids)):
+            raise HTTPException(status_code=400, detail="Dossier(s) invalide(s) pour ce voyage")
+
     expires_at = None
     if payload.expires_in_days and payload.expires_in_days > 0:
         expires_at = datetime.utcnow() + timedelta(days=payload.expires_in_days)
@@ -306,8 +610,13 @@ async def create_share(
         label=(payload.label or None),
         password_hash=auth.hash_password(payload.password) if payload.password else None,
         expires_at=expires_at,
+        can_download=payload.can_download,
+        scope_all=not folders,
     )
     db.add(share)
+    db.flush()  # assign share.id before linking folders
+    for f in folders:
+        db.add(ShareFolder(share_id=share.id, folder_id=f.id))
     db.commit()
     db.refresh(share)
     return _share_out(share)
@@ -332,6 +641,7 @@ async def revoke_share(
     share = db.query(TripShare).filter(TripShare.id == share_id).first()
     if not share:
         raise HTTPException(status_code=404, detail="Lien non trouvé")
+    db.query(ShareFolder).filter(ShareFolder.share_id == share_id).delete()
     db.delete(share)
     db.commit()
     return {"message": "Lien de partage révoqué"}
@@ -468,6 +778,22 @@ async def check_ollama_status(_: dict = Depends(auth.require_admin)):
 
 # ── Trips CRUD ──────────────────────────────────────────
 
+# Content views selectable per trip. `upload`/`settings` are always-on admin
+# actions and never configurable; `people` is admin-only (faces stay private).
+ALLOWED_VIEWS = ("map", "timeline", "album", "folders", "people")
+
+
+def _normalize_views(views: list[str] | None) -> str | None:
+    """Validate + de-duplicate a view list into the stored CSV string."""
+    if views is None:
+        return None
+    out: list[str] = []
+    for v in views:
+        if v in ALLOWED_VIEWS and v not in out:
+            out.append(v)
+    return ",".join(out)
+
+
 def _build_trip_context(trip: Trip, db: Session) -> TripContext:
     people = db.query(Person).filter(Person.trip_id == trip.id).all()
     people_dicts = [
@@ -509,6 +835,11 @@ async def create_trip(payload: TripCreate, db: Session = Depends(get_db), _: dic
         center_lng=lng,
         center_zoom=zoom,
     )
+    ev = _normalize_views(payload.enabled_views)
+    if ev:
+        trip.enabled_views = ev
+    if payload.default_view in ALLOWED_VIEWS:
+        trip.default_view = payload.default_view
     db.add(trip)
     db.commit()
     db.refresh(trip)
@@ -534,7 +865,16 @@ async def update_trip(trip_id: int, payload: TripUpdate, db: Session = Depends(g
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    data = payload.model_dump(exclude_unset=True)
+    if "enabled_views" in data:
+        ev = _normalize_views(data.pop("enabled_views"))
+        if ev:
+            trip.enabled_views = ev
+    if "default_view" in data:
+        dv = data.pop("default_view")
+        if dv in ALLOWED_VIEWS:
+            trip.default_view = dv
+    for field, value in data.items():
         setattr(trip, field, value)
     db.commit()
     db.refresh(trip)
@@ -548,6 +888,9 @@ async def delete_trip(trip_id: int, db: Session = Depends(get_db), _: dict = Dep
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
     for photo in trip.photos:
         _delete_photo_files(photo)
+    downloads_svc.delete_archives(trip)
+    for folder in trip.folders:
+        downloads_svc.delete_archives(folder)
     db.delete(trip)
     db.commit()
     return {"message": f"Voyage '{trip.name}' supprimé"}
@@ -563,6 +906,10 @@ def _delete_photo_files(photo: Photo):
         thumb_path = Path(settings.thumbnail_storage_path) / photo.thumbnail_path
         if thumb_path.exists():
             thumb_path.unlink()
+    if photo.web_path:
+        web_path = Path(settings.web_storage_path) / photo.web_path
+        if web_path.exists():
+            web_path.unlink()
     for face in photo.faces:
         if face.crop_path:
             crop_path = Path(settings.face_crop_path) / face.crop_path
@@ -570,17 +917,43 @@ def _delete_photo_files(photo: Photo):
                 crop_path.unlink()
 
 
+def _mark_trip_archives_stale(db: Session, trip_id: int) -> None:
+    """Call whenever a trip's photo set changes — keeps download UI honest."""
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if trip:
+        downloads_svc.mark_stale(trip)
+        db.commit()
+
+
+def _mark_folder_archives_stale(db: Session, folder_id: int | None) -> None:
+    """Call whenever a folder's photo set changes (upload/move/delete).
+
+    Marks the folder AND all its ancestors stale: a parent's archive is
+    recursive, so it contains this folder's photos."""
+    if folder_id is None:
+        return
+    ids = [folder_id] + folders_svc.ancestor_ids(db, folder_id)
+    for f in db.query(Folder).filter(Folder.id.in_(ids)).all():
+        downloads_svc.mark_stale(f)
+    db.commit()
+
+
 @app.post("/api/trips/{trip_id}/photos/upload", response_model=PhotoUploadResponse)
 async def upload_photo(
     trip_id: int,
     file: UploadFile = File(...),
     skip_ai: bool = False,
+    folder_id: int | None = None,
     db: Session = Depends(get_db),
     _: dict = Depends(auth.require_admin),
 ):
     trip = db.query(Trip).filter(Trip.id == trip_id).first()
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    if folder_id is not None and not db.query(Folder).filter(
+        Folder.id == folder_id, Folder.trip_id == trip_id
+    ).first():
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
 
     if not file.filename or not validate_extension(file.filename):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Type de fichier non supporté")
@@ -593,6 +966,7 @@ async def upload_photo(
     filename = save_photo(contents, file.filename)
     photo_path = Path(settings.photo_storage_path) / filename
     thumbnail_name = generate_thumbnail(filename)
+    web_name = generate_web_version(filename)
 
     latitude = metadata["latitude"]
     longitude = metadata["longitude"]
@@ -602,6 +976,7 @@ async def upload_photo(
 
     photo = Photo(
         trip_id=trip_id,
+        folder_id=folder_id,
         filename=filename,
         original_name=file.filename,
         taken_at=metadata["taken_at"],
@@ -609,6 +984,7 @@ async def upload_photo(
         longitude=longitude,
         location_name=location_name,
         thumbnail_path=thumbnail_name,
+        web_path=web_name,
         processing_status="done" if skip_ai else "pending",
     )
     db.add(photo)
@@ -619,30 +995,16 @@ async def upload_photo(
         trip.cover_photo_id = photo.id
         db.commit()
 
-    if skip_ai:
-        # Local-only: run face detection (local) but skip LLM calls
-        try:
-            detected_faces = detect_faces(photo_path)
-            known_people = _get_known_embeddings(db, trip_id)
-            for fd in detected_faces:
-                person_id = find_matching_person(fd["embedding"], known_people) if known_people else None
-                face = Face(
-                    photo_id=photo.id,
-                    person_id=person_id,
-                    embedding=fd["embedding"],
-                    crop_path=fd["crop_path"],
-                    bbox_x=fd["bbox_x"],
-                    bbox_y=fd["bbox_y"],
-                    bbox_w=fd["bbox_w"],
-                    bbox_h=fd["bbox_h"],
-                    confidence=fd["confidence"],
-                )
-                db.add(face)
-            db.commit()
-        except Exception as e:
-            logger.warning("Face detection failed for %s: %s", photo.original_name, e)
+    # New photo invalidates any cached archives (trip + its folder).
+    downloads_svc.mark_stale(trip)
+    db.commit()
+    _mark_folder_archives_stale(db, folder_id)
 
-        return PhotoUploadResponse(photo=PhotoOut.model_validate(photo), message="Photo enregistrée (mode local)")
+    if skip_ai:
+        # Mode local = aucune analyse (ni LLM, ni détection de visages). C'est
+        # le mode utilisé pour les uploads "partage de photos sans IA". On peut
+        # toujours relancer l'analyse plus tard via /photos/analyze-pending.
+        return PhotoUploadResponse(photo=PhotoOut.model_validate(photo), message="Photo enregistrée (sans IA)")
 
     await _processing_queue.put(photo.id)
     return PhotoUploadResponse(photo=PhotoOut.model_validate(photo), message="Photo enregistrée, analyse en cours")
@@ -688,6 +1050,728 @@ async def get_processing_status(trip_id: int, db: Session = Depends(get_db), _: 
     return {"pending": pending, "done": done, "errors": errors, "total": total}
 
 
+# ── ZIP upload (bulk) ────────────────────────────────────
+
+@app.post("/api/trips/{trip_id}/photos/upload-zip")
+async def upload_zip(
+    trip_id: int,
+    files: list[UploadFile] = File(..., description="Un ou plusieurs fichiers .zip"),
+    skip_ai: bool = False,
+    folder_id: int | None = None,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    """Accept one or many ZIPs, persist each to staging, and enqueue extraction.
+
+    Extraction runs in the background (`_zip_worker`), so this endpoint returns
+    fast even for a 10 GB archive. Photos are ingested one by one as the worker
+    walks the archive, and the AI worker picks them up.
+    """
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    if folder_id is not None and not db.query(Folder).filter(
+        Folder.id == folder_id, Folder.trip_id == trip_id
+    ).first():
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+
+    if not files:
+        raise HTTPException(status_code=400, detail="Aucun fichier reçu")
+
+    staging = Path(settings.zip_staging_path)
+    staging.mkdir(parents=True, exist_ok=True)
+    queued = 0
+
+    for f in files:
+        if not f.filename or not f.filename.lower().endswith(".zip"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Seuls les fichiers .zip sont acceptés ({f.filename}).",
+            )
+
+        # Stream to disk so we never load multi-GB archives into RAM.
+        # The skip_ai flag and target folder are carried in the filename so the
+        # startup recovery worker can pick up where it left off.
+        # Convention: trip-<tid>-f<fid>-<token>[.skip_ai].zip (fid 0 = no folder).
+        suffix = ".skip_ai.zip" if skip_ai else ".zip"
+        token = secrets.token_hex(6)
+        target = staging / f"trip-{trip_id}-f{folder_id or 0}-{token}{suffix}"
+        written = 0
+        with target.open("wb") as out:
+            while True:
+                chunk = await f.read(8 * 1024 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > settings.max_zip_size:
+                    out.close()
+                    target.unlink(missing_ok=True)
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Archive trop volumineuse (>{settings.max_zip_size // (1024**3)} Go)",
+                    )
+                out.write(chunk)
+
+        await _zip_queue.put({
+            "zip_path": str(target),
+            "trip_id": trip_id,
+            "skip_ai": skip_ai,
+            "folder_id": folder_id,
+        })
+        queued += 1
+
+    return {
+        "message": f"{queued} archive(s) en cours d'extraction. Les photos apparaîtront progressivement.",
+        "queued": queued,
+    }
+
+
+@app.get("/api/trips/{trip_id}/photos/zip-status")
+async def zip_status(trip_id: int, _: dict = Depends(auth.require_admin)):
+    """How many ZIP archives are still queued for this trip (and globally)."""
+    staging = Path(settings.zip_staging_path)
+    pending_total = len(list(staging.glob("*.zip"))) if staging.exists() else 0
+    pending_trip = len(list(staging.glob(f"trip-{trip_id}-*.zip"))) if staging.exists() else 0
+    return {"pending_for_trip": pending_trip, "pending_total": pending_total}
+
+
+# ── Resumable chunked uploads ───────────────────────────────
+# Cloudflare's free/pro plans cap request bodies at ~100 MB. To upload large
+# ZIPs (wedding archives can be many GB), the client splits the file into
+# `upload_chunk_size`-sized chunks and PATCHes them one by one. Each chunk is
+# appended to a per-session staging file; the session row tracks progress, so
+# a dropped connection or a tab reload can resume from `received`.
+
+def _upload_status(upload: Upload) -> UploadStatus:
+    return UploadStatus(
+        upload_id=upload.id,
+        filename=upload.filename,
+        total_size=upload.total_size,
+        received=upload.received,
+        chunk_size=settings.upload_chunk_size,
+        status=upload.status,
+        kind=upload.kind,
+        skip_ai=upload.skip_ai,
+        folder_id=upload.folder_id,
+    )
+
+
+def _upload_path(upload_id: str) -> Path:
+    return Path(settings.upload_staging_path) / f"{upload_id}.part"
+
+
+@app.post("/api/trips/{trip_id}/uploads", response_model=UploadStatus)
+async def create_upload(
+    trip_id: int,
+    payload: UploadInitRequest,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    if payload.folder_id is not None and not db.query(Folder).filter(
+        Folder.id == payload.folder_id, Folder.trip_id == trip_id
+    ).first():
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    if payload.kind != "zip":
+        raise HTTPException(status_code=400, detail="kind doit être 'zip'")
+    if payload.total_size <= 0:
+        raise HTTPException(status_code=400, detail="Taille invalide")
+    if payload.total_size > settings.max_zip_size:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Fichier trop volumineux (>{settings.max_zip_size // (1024**3)} Go)",
+        )
+
+    upload_id = _uuid.uuid4().hex
+    temp_name = f"{upload_id}.part"
+    # Touch the staging file so PATCH calls have something to append to.
+    (Path(settings.upload_staging_path) / temp_name).write_bytes(b"")
+
+    upload = Upload(
+        id=upload_id,
+        trip_id=trip_id,
+        folder_id=payload.folder_id,
+        filename=payload.filename[:500],
+        total_size=payload.total_size,
+        received=0,
+        temp_filename=temp_name,
+        kind=payload.kind,
+        skip_ai=payload.skip_ai,
+        status="in_progress",
+    )
+    db.add(upload)
+    db.commit()
+    db.refresh(upload)
+    return _upload_status(upload)
+
+
+@app.get("/api/uploads/{upload_id}", response_model=UploadStatus)
+async def get_upload(
+    upload_id: str,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if not upload:
+        raise HTTPException(status_code=404, detail="Upload introuvable")
+    # Reconcile with disk in case of a previous crash: the file is the source
+    # of truth, the row catches up.
+    path = _upload_path(upload_id)
+    actual = path.stat().st_size if path.is_file() else 0
+    if actual != upload.received:
+        upload.received = actual
+        upload.updated_at = datetime.utcnow()
+        db.commit()
+    return _upload_status(upload)
+
+
+@app.patch("/api/uploads/{upload_id}", response_model=UploadStatus)
+async def append_upload_chunk(
+    upload_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    """Append a chunk to the upload. The client must send `Content-Range:
+    bytes <start>-<end>/<total>` so we can validate where the chunk fits.
+
+    Chunks must arrive in order (start == upload.received). Out-of-order
+    chunks are refused with 409 — the client can call GET to find out where
+    to resume from."""
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if not upload:
+        raise HTTPException(status_code=404, detail="Upload introuvable")
+    if upload.status != "in_progress":
+        raise HTTPException(status_code=409, detail=f"Upload déjà {upload.status}")
+
+    range_header = request.headers.get("content-range") or request.headers.get("Content-Range")
+    if not range_header or not range_header.startswith("bytes "):
+        raise HTTPException(status_code=400, detail="En-tête Content-Range manquant")
+    try:
+        spec = range_header.removeprefix("bytes ").strip()
+        range_part, total_part = spec.split("/", 1)
+        start_s, end_s = range_part.split("-", 1)
+        start = int(start_s)
+        end = int(end_s)
+        total = int(total_part)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail="Content-Range malformé")
+
+    if total != upload.total_size:
+        raise HTTPException(status_code=400, detail="Taille totale incohérente avec l'init")
+    if start != upload.received:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Chunk hors séquence (attendu start={upload.received}, reçu start={start})",
+        )
+    if end < start or end >= total:
+        raise HTTPException(status_code=400, detail="Plage invalide")
+
+    chunk_len = end - start + 1
+    path = _upload_path(upload_id)
+    written = 0
+    try:
+        with path.open("ab") as f:
+            async for raw in request.stream():
+                if not raw:
+                    continue
+                if written + len(raw) > chunk_len:
+                    # Trim if more bytes than advertised arrive (shouldn't normally happen).
+                    raw = raw[: chunk_len - written]
+                f.write(raw)
+                written += len(raw)
+                if written >= chunk_len:
+                    break
+    except Exception:
+        logger.exception("Chunk write failed for upload %s", upload_id)
+        raise HTTPException(status_code=500, detail="Écriture impossible")
+
+    if written != chunk_len:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Chunk incomplet (attendu {chunk_len}, reçu {written})",
+        )
+
+    upload.received += written
+    upload.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(upload)
+    return _upload_status(upload)
+
+
+@app.post("/api/uploads/{upload_id}/finalize")
+async def finalize_upload(
+    upload_id: str,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if not upload:
+        raise HTTPException(status_code=404, detail="Upload introuvable")
+    if upload.status != "in_progress":
+        raise HTTPException(status_code=409, detail=f"Upload déjà {upload.status}")
+    if upload.received != upload.total_size:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Upload incomplet ({upload.received}/{upload.total_size})",
+        )
+
+    src = _upload_path(upload_id)
+    if not src.is_file():
+        upload.status = "failed"
+        db.commit()
+        raise HTTPException(status_code=500, detail="Fichier de staging introuvable")
+
+    if upload.kind == "zip":
+        # Move into zip_staging with the same naming convention as the direct
+        # upload route so the existing extraction worker picks it up unchanged.
+        suffix = ".skip_ai.zip" if upload.skip_ai else ".zip"
+        token = secrets.token_hex(6)
+        dest = Path(settings.zip_staging_path) / f"trip-{upload.trip_id}-f{upload.folder_id or 0}-{token}{suffix}"
+        try:
+            shutil.move(str(src), str(dest))
+        except Exception:
+            logger.exception("Failed to move upload %s into zip staging", upload_id)
+            upload.status = "failed"
+            db.commit()
+            raise HTTPException(status_code=500, detail="Finalisation impossible")
+
+        await _zip_queue.put({
+            "zip_path": str(dest),
+            "trip_id": upload.trip_id,
+            "skip_ai": upload.skip_ai,
+            "folder_id": upload.folder_id,
+        })
+        upload.status = "complete"
+        upload.updated_at = datetime.utcnow()
+        db.commit()
+        return {"message": "Archive en cours d'extraction.", "queued": 1}
+
+    upload.status = "failed"
+    db.commit()
+    raise HTTPException(status_code=400, detail=f"kind '{upload.kind}' non supporté")
+
+
+@app.delete("/api/uploads/{upload_id}")
+async def cancel_upload(
+    upload_id: str,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if not upload:
+        return {"message": "Upload déjà nettoyé"}
+    path = _upload_path(upload_id)
+    try:
+        if path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+    db.delete(upload)
+    db.commit()
+    return {"message": "Upload annulé"}
+
+
+@app.get("/api/trips/{trip_id}/uploads", response_model=list[UploadStatus])
+async def list_trip_uploads(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    """In-progress uploads for this trip — used by the UI to detect a session
+    that can be resumed after a tab reload."""
+    rows = (
+        db.query(Upload)
+        .filter(Upload.trip_id == trip_id, Upload.status == "in_progress")
+        .order_by(Upload.created_at.desc())
+        .all()
+    )
+    return [_upload_status(u) for u in rows]
+
+
+def _gc_stale_uploads() -> None:
+    """Drop upload sessions older than `upload_ttl_hours` and their staging files."""
+    cutoff = datetime.utcnow() - _timedelta(hours=settings.upload_ttl_hours)
+    with SessionLocal() as db:
+        stale = db.query(Upload).filter(Upload.updated_at < cutoff).all()
+        for u in stale:
+            try:
+                _upload_path(u.id).unlink(missing_ok=True)
+            except OSError:
+                pass
+            db.delete(u)
+        if stale:
+            db.commit()
+            logger.info("GC: dropped %d stale upload session(s)", len(stale))
+
+    # Orphan staging files (no matching row) — happens after a crash mid-init.
+    staging = Path(settings.upload_staging_path)
+    if not staging.exists():
+        return
+    with SessionLocal() as db:
+        known_ids = {row[0] for row in db.query(Upload.id).all()}
+    for f in staging.glob("*.part"):
+        if f.stem not in known_ids:
+            try:
+                if datetime.utcfromtimestamp(f.stat().st_mtime) < cutoff:
+                    f.unlink()
+            except OSError:
+                pass
+
+
+# ── Trip downloads (pre-built archives) ──────────────────
+
+def _download_status_payload(trip: Trip) -> TripDownloadsOut:
+    def _one(prefix: str) -> DownloadFormatStatus:
+        status = getattr(trip, f"{prefix}_status")
+        filename = getattr(trip, f"{prefix}_filename")
+        size = getattr(trip, f"{prefix}_size")
+        built_at = getattr(trip, f"{prefix}_built_at")
+        photo_count = getattr(trip, f"{prefix}_photo_count")
+        on_disk = False
+        if filename:
+            on_disk = (Path(settings.download_storage_path) / filename).is_file()
+        available = status in ("ready", "stale") and on_disk
+        return DownloadFormatStatus(
+            status=status if (status != "ready" or on_disk) else "error",
+            size=size,
+            built_at=built_at,
+            photo_count=photo_count,
+            available=available,
+        )
+    return TripDownloadsOut(web=_one("zip_web"), original=_one("zip_original"))
+
+
+@app.get("/api/trips/{trip_id}/downloads", response_model=TripDownloadsOut)
+async def get_trip_downloads(
+    trip_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_trip_access),
+):
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    return _download_status_payload(trip)
+
+
+@app.post("/api/trips/{trip_id}/downloads/prepare", response_model=TripDownloadsOut)
+async def prepare_trip_download(
+    trip_id: int,
+    payload: PrepareDownloadRequest,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    if payload.format not in downloads_svc.FORMATS:
+        raise HTTPException(status_code=400, detail="Format inconnu (web|original)")
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+
+    photo_count = db.query(func.count(Photo.id)).filter(Photo.trip_id == trip_id).scalar() or 0
+    if photo_count == 0:
+        raise HTTPException(status_code=400, detail="Aucune photo dans ce voyage")
+
+    current = getattr(trip, f"zip_{payload.format}_status")
+    if current == "building":
+        return _download_status_payload(trip)
+
+    setattr(trip, f"zip_{payload.format}_status", "building")
+    db.commit()
+
+    # Kick off the (CPU-bound, IO-heavy) build in a worker thread so the event
+    # loop stays responsive.
+    asyncio.create_task(asyncio.to_thread(downloads_svc.build_archive, "trip", trip_id, payload.format))
+
+    db.refresh(trip)
+    return _download_status_payload(trip)
+
+
+@app.get("/api/trips/{trip_id}/downloads/{fmt}")
+async def download_trip_archive(
+    trip_id: int,
+    fmt: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if fmt not in downloads_svc.FORMATS:
+        raise HTTPException(status_code=404, detail="Format inconnu")
+    # The whole-event archive contains every photo → only owner or a whole-event
+    # share with download rights. Folder-scoped visitors download per folder.
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    if not fa.download_all:
+        raise HTTPException(status_code=401, detail="Téléchargement non autorisé")
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+
+    filename = getattr(trip, f"zip_{fmt}_filename")
+    status_value = getattr(trip, f"zip_{fmt}_status")
+    if not filename or status_value not in ("ready", "stale"):
+        raise HTTPException(status_code=404, detail="Archive non disponible. Demandez à l'admin de la préparer.")
+
+    path = Path(settings.download_storage_path) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Archive introuvable sur le serveur")
+
+    label = "originales" if fmt == "original" else "web"
+    download_name = f"{trip.name} - photos {label}.zip"
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=download_name,
+        headers={"Cache-Control": "private, max-age=0, no-cache"},
+    )
+
+
+# ── Folders (scoped by trip) ─────────────────────────────
+
+@app.get("/api/trips/{trip_id}/access", response_model=TripAccessOut)
+async def get_trip_access(
+    trip_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_trip_access),
+):
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    return TripAccessOut(
+        is_owner=fa.is_owner,
+        read_all=fa.read_all,
+        download_all=fa.download_all,
+        read_folders=sorted(fa.read_folders),
+        download_folders=sorted(fa.download_folders),
+    )
+
+
+def _folder_cover_thumbnail(db: Session, folder_id: int) -> str | None:
+    first = (
+        db.query(Photo)
+        .filter(Photo.folder_id == folder_id, Photo.thumbnail_path.isnot(None))
+        .order_by(Photo.taken_at.asc().nullslast(), Photo.id.asc())
+        .first()
+    )
+    return first.thumbnail_path if first else None
+
+
+def _enrich_folder(folder: Folder, db: Session) -> dict:
+    photo_count = db.query(func.count(Photo.id)).filter(Photo.folder_id == folder.id).scalar() or 0
+    data = FolderOut.model_validate(folder).model_dump()
+    data["photo_count"] = photo_count
+    data["cover_thumbnail"] = _folder_cover_thumbnail(db, folder.id)
+    return data
+
+
+@app.get("/api/trips/{trip_id}/folders", response_model=list[FolderOut])
+async def list_folders(
+    trip_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_trip_access),
+):
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    folders = (
+        db.query(Folder)
+        .filter(Folder.trip_id == trip_id)
+        .order_by(Folder.position.asc(), Folder.created_at.asc())
+        .all()
+    )
+    if not (fa.is_owner or fa.read_all):
+        folders = [f for f in folders if f.id in fa.read_folders]
+    return [_enrich_folder(f, db) for f in folders]
+
+
+@app.post("/api/trips/{trip_id}/folders", response_model=FolderOut)
+async def create_folder(
+    trip_id: int,
+    payload: FolderCreate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        raise HTTPException(status_code=404, detail="Voyage non trouvé")
+    if payload.parent_id is not None and not db.query(Folder).filter(
+        Folder.id == payload.parent_id, Folder.trip_id == trip_id
+    ).first():
+        raise HTTPException(status_code=404, detail="Dossier parent non trouvé")
+    max_pos = db.query(func.max(Folder.position)).filter(Folder.trip_id == trip_id).scalar() or 0
+    folder = Folder(
+        trip_id=trip_id,
+        parent_id=payload.parent_id,
+        name=payload.name,
+        description=payload.description,
+        position=max_pos + 1,
+    )
+    db.add(folder)
+    db.commit()
+    db.refresh(folder)
+    return _enrich_folder(folder, db)
+
+
+@app.patch("/api/folders/{folder_id}", response_model=FolderOut)
+async def update_folder(
+    folder_id: int,
+    payload: FolderUpdate,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    folder = db.query(Folder).filter(Folder.id == folder_id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    data = payload.model_dump(exclude_unset=True)
+    if "parent_id" in data:
+        new_parent = data.pop("parent_id")
+        if new_parent is not None and not db.query(Folder).filter(
+            Folder.id == new_parent, Folder.trip_id == folder.trip_id
+        ).first():
+            raise HTTPException(status_code=404, detail="Dossier parent non trouvé")
+        if folders_svc.would_create_cycle(db, folder.id, new_parent):
+            raise HTTPException(status_code=400, detail="Déplacement impossible (cycle de dossiers)")
+        folder.parent_id = new_parent
+    for field, value in data.items():
+        setattr(folder, field, value)
+    db.commit()
+    db.refresh(folder)
+    return _enrich_folder(folder, db)
+
+
+@app.delete("/api/folders/{folder_id}")
+async def delete_folder(
+    folder_id: int,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    folder = db.query(Folder).filter(Folder.id == folder_id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    name = folder.name
+    parent_id = folder.parent_id
+    # Non-destructive: lift direct sub-folders up to this folder's parent, unfile
+    # direct photos (kept), drop share scopings, clean archive files.
+    db.query(Folder).filter(Folder.parent_id == folder_id).update({"parent_id": parent_id})
+    db.query(Photo).filter(Photo.folder_id == folder_id).update({"folder_id": None})
+    db.query(ShareFolder).filter(ShareFolder.folder_id == folder_id).delete()
+    downloads_svc.delete_archives(folder)
+    db.delete(folder)
+    db.commit()
+    # The parent chain's recursive archives no longer match.
+    _mark_folder_archives_stale(db, parent_id)
+    return {"message": f"Dossier '{name}' supprimé"}
+
+
+@app.post("/api/photos/move")
+async def move_photos(
+    payload: PhotoMoveRequest,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    if len(payload.ids) > 500:
+        raise HTTPException(status_code=400, detail="Maximum 500 photos à la fois")
+    target: Folder | None = None
+    if payload.folder_id is not None:
+        target = db.query(Folder).filter(Folder.id == payload.folder_id).first()
+        if not target:
+            raise HTTPException(status_code=404, detail="Dossier cible non trouvé")
+    photos = db.query(Photo).filter(Photo.id.in_(payload.ids)).all()
+    affected_folders: set[int] = set()
+    moved = 0
+    for p in photos:
+        # Don't move across trips.
+        if target is not None and p.trip_id != target.trip_id:
+            continue
+        if p.folder_id is not None:
+            affected_folders.add(p.folder_id)
+        p.folder_id = payload.folder_id
+        if payload.folder_id is not None:
+            affected_folders.add(payload.folder_id)
+        moved += 1
+    db.commit()
+    # Moves don't change the whole-event archive (same photos), only the folders'.
+    for fid in affected_folders:
+        _mark_folder_archives_stale(db, fid)
+    return {"message": f"{moved} photo(s) déplacée(s)", "moved": moved}
+
+
+# ── Folder downloads (pre-built archives) ────────────────
+
+@app.get("/api/trips/{trip_id}/folders/{folder_id}/downloads", response_model=TripDownloadsOut)
+async def get_folder_downloads(
+    trip_id: int,
+    folder_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_trip_access),
+):
+    folder = db.query(Folder).filter(Folder.id == folder_id, Folder.trip_id == trip_id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    if not fa.can_read_folder(folder_id):
+        raise HTTPException(status_code=401, detail="Accès non autorisé")
+    return _download_status_payload(folder)
+
+
+@app.post("/api/trips/{trip_id}/folders/{folder_id}/downloads/prepare", response_model=TripDownloadsOut)
+async def prepare_folder_download(
+    trip_id: int,
+    folder_id: int,
+    payload: PrepareDownloadRequest,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    if payload.format not in downloads_svc.FORMATS:
+        raise HTTPException(status_code=400, detail="Format inconnu (web|original)")
+    folder = db.query(Folder).filter(Folder.id == folder_id, Folder.trip_id == trip_id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    # Recursive, like the archive itself: include the folder's whole subtree.
+    subtree = folders_svc.folder_and_descendants(db, folder_id)
+    photo_count = db.query(func.count(Photo.id)).filter(Photo.folder_id.in_(subtree)).scalar() or 0
+    if photo_count == 0:
+        raise HTTPException(status_code=400, detail="Aucune photo dans ce dossier")
+    if getattr(folder, f"zip_{payload.format}_status") == "building":
+        return _download_status_payload(folder)
+    setattr(folder, f"zip_{payload.format}_status", "building")
+    db.commit()
+    asyncio.create_task(asyncio.to_thread(downloads_svc.build_archive, "folder", folder_id, payload.format))
+    db.refresh(folder)
+    return _download_status_payload(folder)
+
+
+@app.get("/api/trips/{trip_id}/folders/{folder_id}/downloads/{fmt}")
+async def download_folder_archive(
+    trip_id: int,
+    folder_id: int,
+    fmt: str,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    if fmt not in downloads_svc.FORMATS:
+        raise HTTPException(status_code=404, detail="Format inconnu")
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    if not fa.can_download_folder(folder_id):
+        raise HTTPException(status_code=401, detail="Téléchargement non autorisé")
+    folder = db.query(Folder).filter(Folder.id == folder_id, Folder.trip_id == trip_id).first()
+    if not folder:
+        raise HTTPException(status_code=404, detail="Dossier non trouvé")
+    filename = getattr(folder, f"zip_{fmt}_filename")
+    status_value = getattr(folder, f"zip_{fmt}_status")
+    if not filename or status_value not in ("ready", "stale"):
+        raise HTTPException(status_code=404, detail="Archive non disponible. Demandez à l'admin de la préparer.")
+    path = Path(settings.download_storage_path) / filename
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Archive introuvable sur le serveur")
+    label = "originales" if fmt == "original" else "web"
+    download_name = f"{folder.name} - photos {label}.zip"
+    return FileResponse(
+        path,
+        media_type="application/zip",
+        filename=download_name,
+        headers={"Cache-Control": "private, max-age=0, no-cache"},
+    )
+
+
 def _get_known_embeddings(db: Session, trip_id: int) -> list[dict]:
     people = db.query(Person).filter(Person.trip_id == trip_id).all()
     result = []
@@ -701,16 +1785,30 @@ def _get_known_embeddings(db: Session, trip_id: int) -> list[dict]:
 @app.get("/api/trips/{trip_id}/photos", response_model=list[PhotoOut])
 async def list_photos(
     trip_id: int,
+    request: Request,
     limit: int = 200,
     offset: int = 0,
     category: str | None = None,
     day: date | None = None,
     person_id: int | None = None,
+    folder_id: int | None = None,
     db: Session = Depends(get_db),
     _: dict = Depends(auth.require_trip_access),
 ):
     limit = min(limit, 500)
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
     query = db.query(Photo).filter(Photo.trip_id == trip_id)
+
+    # Folder-scoped visitors only see photos in folders they can read.
+    if not (fa.is_owner or fa.read_all):
+        if not fa.read_folders:
+            return []
+        query = query.filter(Photo.folder_id.in_(fa.read_folders))
+
+    if folder_id is not None:
+        if not fa.can_read_folder(folder_id):
+            raise HTTPException(status_code=401, detail="Accès non autorisé")
+        query = query.filter(Photo.folder_id == folder_id)
 
     if category:
         query = query.filter(Photo.category == category)
@@ -731,7 +1829,8 @@ async def get_photo(photo_id: int, request: Request, db: Session = Depends(get_d
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo non trouvée")
-    if not auth.can_access_trip(db, auth.get_session(request), photo.trip_id):
+    fa = auth.folder_access(db, auth.get_session(request), photo.trip_id)
+    if not fa.can_read_photo(photo.folder_id):
         raise HTTPException(status_code=401, detail="Accès non autorisé")
     return PhotoOut.model_validate(photo)
 
@@ -741,9 +1840,14 @@ async def delete_photo(photo_id: int, db: Session = Depends(get_db), _: dict = D
     photo = db.query(Photo).filter(Photo.id == photo_id).first()
     if not photo:
         raise HTTPException(status_code=404, detail="Photo non trouvée")
+    trip_id = photo.trip_id
+    folder_id = photo.folder_id
     _delete_photo_files(photo)
     db.delete(photo)
     db.commit()
+    if trip_id is not None:
+        _mark_trip_archives_stale(db, trip_id)
+    _mark_folder_archives_stale(db, folder_id)
     return {"message": "Photo supprimée"}
 
 
@@ -752,12 +1856,22 @@ async def bulk_delete_photos(request: BulkDeleteRequest, db: Session = Depends(g
     if len(request.ids) > 200:
         raise HTTPException(status_code=400, detail="Maximum 200 photos à la fois")
     photos = db.query(Photo).filter(Photo.id.in_(request.ids)).all()
+    affected_trips: set[int] = set()
+    affected_folders: set[int] = set()
     deleted = 0
     for photo in photos:
+        if photo.trip_id is not None:
+            affected_trips.add(photo.trip_id)
+        if photo.folder_id is not None:
+            affected_folders.add(photo.folder_id)
         _delete_photo_files(photo)
         db.delete(photo)
         deleted += 1
     db.commit()
+    for tid in affected_trips:
+        _mark_trip_archives_stale(db, tid)
+    for fid in affected_folders:
+        _mark_folder_archives_stale(db, fid)
     return {"message": f"{deleted} photo(s) supprimée(s)", "deleted": deleted}
 
 
@@ -776,10 +1890,16 @@ async def update_photo(photo_id: int, payload: PhotoUpdate, db: Session = Depend
 # ── Days & Summaries (scoped by trip) ───────────────────
 
 @app.get("/api/trips/{trip_id}/days")
-async def list_days(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
+async def list_days(trip_id: int, request: Request, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    day_filter = [Photo.trip_id == trip_id, Photo.taken_at.isnot(None)]
+    if not (fa.is_owner or fa.read_all):
+        if not fa.read_folders:
+            return []
+        day_filter.append(Photo.folder_id.in_(fa.read_folders))
     rows = (
         db.query(func.date(Photo.taken_at).label("day"), func.count(Photo.id).label("count"))
-        .filter(Photo.trip_id == trip_id, Photo.taken_at.isnot(None))
+        .filter(*day_filter)
         .group_by(func.date(Photo.taken_at))
         .order_by(func.date(Photo.taken_at).asc())
         .all()
@@ -858,17 +1978,22 @@ async def update_summary(summary_id: int, payload: DaySummaryUpdate, db: Session
 
 
 @app.get("/api/trips/{trip_id}/stats", response_model=TripStatsOut)
-async def get_stats(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
-    total_photos = db.query(func.count(Photo.id)).filter(Photo.trip_id == trip_id).scalar() or 0
+async def get_stats(trip_id: int, request: Request, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    base = [Photo.trip_id == trip_id]
+    if not (fa.is_owner or fa.read_all):
+        # Empty set → no readable photos: an impossible filter keeps aggregates at 0.
+        base.append(Photo.folder_id.in_(fa.read_folders) if fa.read_folders else Photo.id.is_(None))
+    total_photos = db.query(func.count(Photo.id)).filter(*base).scalar() or 0
     total_days = (
         db.query(func.count(distinct(func.date(Photo.taken_at))))
-        .filter(Photo.trip_id == trip_id, Photo.taken_at.isnot(None))
+        .filter(*base, Photo.taken_at.isnot(None))
         .scalar() or 0
     )
-    cat_rows = db.query(Photo.category, func.count(Photo.id)).filter(Photo.trip_id == trip_id).group_by(Photo.category).all()
+    cat_rows = db.query(Photo.category, func.count(Photo.id)).filter(*base).group_by(Photo.category).all()
     categories = {cat or "autre": count for cat, count in cat_rows}
-    min_date = db.query(func.min(Photo.taken_at)).filter(Photo.trip_id == trip_id).scalar()
-    max_date = db.query(func.max(Photo.taken_at)).filter(Photo.trip_id == trip_id).scalar()
+    min_date = db.query(func.min(Photo.taken_at)).filter(*base).scalar()
+    max_date = db.query(func.max(Photo.taken_at)).filter(*base).scalar()
     return TripStatsOut(
         total_photos=total_photos,
         total_days=total_days,
@@ -1176,8 +2301,13 @@ async def save_album(trip_id: int, request: AlbumSaveRequest, db: Session = Depe
 
 
 @app.get("/api/trips/{trip_id}/albums", response_model=list[SavedAlbumSummary])
-async def list_saved_albums(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
+async def list_saved_albums(trip_id: int, request: Request, db: Session = Depends(get_db), _: dict = Depends(auth.require_trip_access)):
     import json
+    # A saved album can mix photos from several folders, so it's only exposed to
+    # whole-event grants (owner or scope_all share), never to folder-scoped links.
+    fa = auth.folder_access(db, auth.get_session(request), trip_id)
+    if not (fa.is_owner or fa.read_all):
+        return []
     albums = db.query(SavedAlbum).filter(SavedAlbum.trip_id == trip_id).order_by(SavedAlbum.created_at.desc()).all()
     result = []
     for album in albums:
@@ -1202,7 +2332,8 @@ async def get_saved_album(album_id: int, request: Request, db: Session = Depends
     album = db.query(SavedAlbum).filter(SavedAlbum.id == album_id).first()
     if not album:
         raise HTTPException(status_code=404, detail="Album non trouvé")
-    if not auth.can_access_trip(db, auth.get_session(request), album.trip_id):
+    fa = auth.folder_access(db, auth.get_session(request), album.trip_id)
+    if not (fa.is_owner or fa.read_all):
         raise HTTPException(status_code=401, detail="Accès non autorisé")
 
     photo_ids = json.loads(album.photo_ids_json)

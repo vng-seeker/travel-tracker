@@ -1,4 +1,4 @@
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import {
   Upload,
   ImagePlus,
@@ -8,9 +8,19 @@ import {
   Zap,
   WifiOff,
   Sparkles,
+  Archive,
+  X as XIcon,
 } from "lucide-react";
 import api from "../../api/client";
-import type { Photo } from "../../types";
+import {
+  chunkedUploadZip,
+  pruneStaleResumeEntries,
+  type UploadProgress,
+  type UploadStatus,
+} from "../../api/chunkedUpload";
+import type { Photo, Folder } from "../../types";
+import { FolderPlus } from "lucide-react";
+import { buildFolderTree } from "../../utils/folderTree";
 
 interface UploadingFile {
   file: File;
@@ -20,6 +30,21 @@ interface UploadingFile {
   error?: string;
 }
 
+function formatBytes(n: number): string {
+  if (!n || n < 0) return "0 o";
+  if (n < 1024) return `${n} o`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(0)} Ko`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} Mo`;
+  return `${(n / 1024 ** 3).toFixed(2)} Go`;
+}
+
+function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "—";
+  if (seconds < 60) return `${Math.round(seconds)} s`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
+  return `${(seconds / 3600).toFixed(1)} h`;
+}
+
 interface Props {
   files: UploadingFile[];
   onAddFiles: (fileList: FileList) => void;
@@ -27,6 +52,10 @@ interface Props {
   skipAi: boolean;
   onToggleSkipAi: () => void;
   tripId: number;
+  folders: Folder[];
+  folderId: number | null;
+  onChangeFolder: (id: number | null) => void;
+  onCreateFolder: (name: string) => Promise<Folder | null>;
   onPhotosChanged: () => void;
 }
 
@@ -37,12 +66,124 @@ export default function PhotoUpload({
   skipAi,
   onToggleSkipAi,
   tripId,
+  folders,
+  folderId,
+  onChangeFolder,
+  onCreateFolder,
   onPhotosChanged,
 }: Props) {
   const [isDragging, setIsDragging] = useState(false);
   const [analyzing, setAnalyzing] = useState(false);
   const [analyzeResult, setAnalyzeResult] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // ZIP upload via the chunked/resumable API so Cloudflare's ~100 MB body cap
+  // doesn't apply: the file is split client-side into ≤80 MB pieces, each
+  // sent as its own PATCH, and the server reassembles. A dropped connection
+  // or a tab reload resumes from the last acknowledged byte.
+  const zipInputRef = useRef<HTMLInputElement>(null);
+  type ZipJob = {
+    name: string;
+    size: number;
+    sent: number;
+    status: "queued" | "uploading" | "done" | "error" | "cancelled";
+    rateBps: number;
+    etaSeconds: number;
+    error?: string;
+    abort: AbortController;
+  };
+  const [zipJobs, setZipJobs] = useState<ZipJob[]>([]);
+  const zipJobsRef = useRef<ZipJob[]>([]);
+  useEffect(() => { zipJobsRef.current = zipJobs; }, [zipJobs]);
+  const [zipPending, setZipPending] = useState<number>(0);
+
+  const refreshZipStatus = useCallback(async () => {
+    try {
+      const { data } = await api.get<{ pending_for_trip: number; pending_total: number }>(
+        `/api/trips/${tripId}/photos/zip-status`,
+      );
+      setZipPending(data.pending_for_trip);
+    } catch {
+      // ignore
+    }
+  }, [tripId]);
+
+  const updateJob = useCallback((name: string, patch: Partial<ZipJob>) => {
+    setZipJobs((prev) => prev.map((j) => (j.name === name ? { ...j, ...patch } : j)));
+  }, []);
+
+  // Sync localStorage with what the server still knows about — drops orphan
+  // entries from previous sessions on this trip.
+  useEffect(() => {
+    (async () => {
+      try {
+        const { data } = await api.get<UploadStatus[]>(`/api/trips/${tripId}/uploads`);
+        pruneStaleResumeEntries(new Set(data.map((u) => u.upload_id)));
+      } catch {
+        // ignore
+      }
+    })();
+  }, [tripId]);
+
+  const handleZipSelected = useCallback(
+    async (fileList: FileList) => {
+      const zips = Array.from(fileList).filter((f) => f.name.toLowerCase().endsWith(".zip"));
+      if (zips.length === 0) return;
+
+      const newJobs: ZipJob[] = zips.map((f) => ({
+        name: f.name,
+        size: f.size,
+        sent: 0,
+        status: "queued",
+        rateBps: 0,
+        etaSeconds: Infinity,
+        abort: new AbortController(),
+      }));
+      setZipJobs((prev) => [...prev, ...newJobs]);
+
+      // Upload one ZIP at a time so the progress bar represents a single
+      // transfer (and the server's queue stays small).
+      for (const file of zips) {
+        const name = file.name;
+        const abort = newJobs.find((j) => j.name === name)?.abort ?? new AbortController();
+        updateJob(name, { status: "uploading" });
+        try {
+          await chunkedUploadZip(file, {
+            tripId,
+            skipAi,
+            folderId,
+            signal: abort.signal,
+            onProgress: (p: UploadProgress) => {
+              updateJob(name, { sent: p.sent, rateBps: p.rateBps, etaSeconds: p.etaSeconds });
+            },
+          });
+          updateJob(name, { status: "done", sent: file.size });
+          onPhotosChanged();
+          refreshZipStatus();
+        } catch (err: unknown) {
+          const wasCancelled = (err as { name?: string })?.name === "UploadCancelledError" || abort.signal.aborted;
+          const detail =
+            (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+            (err instanceof Error ? err.message : "Upload interrompu");
+          updateJob(name, {
+            status: wasCancelled ? "cancelled" : "error",
+            error: wasCancelled ? "Annulé" : detail,
+          });
+        }
+      }
+      if (zipInputRef.current) zipInputRef.current.value = "";
+    },
+    [tripId, skipAi, folderId, onPhotosChanged, refreshZipStatus, updateJob],
+  );
+
+  const cancelZipJob = useCallback((name: string) => {
+    const job = zipJobsRef.current.find((j) => j.name === name);
+    if (job) job.abort.abort();
+  }, []);
+
+  const clearFinishedZips = useCallback(() => {
+    setZipJobs((prev) => prev.filter((j) => j.status !== "done" && j.status !== "cancelled" && j.status !== "error"));
+  }, []);
 
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
@@ -80,8 +221,43 @@ export default function PhotoUpload({
   ).length;
   const isUploading = pendingCount > 0;
 
+  const handleFolderSelect = async (value: string) => {
+    if (value === "__new__") {
+      const name = window.prompt("Nom du nouveau dossier :");
+      if (name && name.trim()) {
+        await onCreateFolder(name.trim());
+      }
+      return;
+    }
+    onChangeFolder(value === "" ? null : parseInt(value, 10));
+  };
+
   return (
     <div className="space-y-4">
+      {/* Destination folder */}
+      <div className="bg-white rounded-xl border border-stone-200 p-4 shadow-sm">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center flex-shrink-0">
+            <FolderPlus size={18} />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium text-stone-700">Dossier de destination</p>
+            <p className="text-xs text-stone-400">Les photos (et ZIP) seront classées dans ce dossier.</p>
+          </div>
+          <select
+            value={folderId ?? ""}
+            onChange={(e) => handleFolderSelect(e.target.value)}
+            className="px-3 py-2 rounded-lg border border-stone-200 text-sm text-stone-700 focus:border-vietnam-red focus:ring-1 focus:ring-vietnam-red outline-none bg-white"
+          >
+            <option value="">Non classées</option>
+            {buildFolderTree(folders).map((f) => (
+              <option key={f.id} value={f.id}>{"— ".repeat(f.depth)}{f.name}</option>
+            ))}
+            <option value="__new__">+ Nouveau dossier…</option>
+          </select>
+        </div>
+      </div>
+
       {/* Mode toggle */}
       <div className="bg-white rounded-xl border border-stone-200 p-4 shadow-sm">
         <div className="flex items-center justify-between">
@@ -97,12 +273,12 @@ export default function PhotoUpload({
             )}
             <div>
               <p className="text-sm font-medium text-stone-700">
-                {skipAi ? "Mode local" : "Mode IA"}
+                {skipAi ? "Sans IA" : "Avec IA"}
               </p>
               <p className="text-xs text-stone-400">
                 {skipAi
-                  ? "Upload rapide, sans appel API — analyse possible après"
-                  : "Chaque photo est analysée par l'IA en arrière-plan"
+                  ? "Aucune analyse (ni description, ni visages) — s'applique aussi aux ZIP"
+                  : "Chaque photo (y compris celles des ZIP) est analysée par l'IA en arrière-plan"
                 }
               </p>
             </div>
@@ -122,6 +298,113 @@ export default function PhotoUpload({
             />
           </button>
         </div>
+      </div>
+
+      {/* ZIP bulk upload (chunked, resumable) */}
+      <div className="bg-white rounded-xl border border-stone-200 p-4 shadow-sm space-y-3">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center flex-shrink-0">
+            <Archive size={18} />
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-medium text-stone-700">Importer un ou plusieurs ZIP</p>
+            <p className="text-xs text-stone-400 mt-0.5">
+              Fichiers de plusieurs Go acceptés — l'upload est découpé en morceaux et
+              reprend automatiquement si la connexion saute (ou si vous rechargez la page).
+            </p>
+          </div>
+        </div>
+
+        <input
+          ref={zipInputRef}
+          type="file"
+          multiple
+          accept=".zip"
+          className="hidden"
+          onChange={(e) => e.target.files && handleZipSelected(e.target.files)}
+        />
+        <button
+          onClick={() => zipInputRef.current?.click()}
+          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-indigo-600 text-white rounded-lg text-sm font-medium hover:bg-indigo-700"
+        >
+          <Archive size={15} />
+          Sélectionner des fichiers .zip
+        </button>
+
+        {zipJobs.length > 0 && (
+          <div className="space-y-2 pt-1">
+            {zipJobs.map((job) => {
+              const pct = job.size > 0 ? Math.min(100, (job.sent / job.size) * 100) : 0;
+              return (
+                <div
+                  key={job.name}
+                  className="rounded-lg border border-stone-100 px-3 py-2 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                      {job.status === "uploading" && <Loader2 size={13} className="animate-spin text-indigo-500 flex-shrink-0" />}
+                      {job.status === "done" && <CheckCircle size={13} className="text-emerald-500 flex-shrink-0" />}
+                      {job.status === "error" && <AlertCircle size={13} className="text-red-500 flex-shrink-0" />}
+                      {job.status === "cancelled" && <AlertCircle size={13} className="text-stone-400 flex-shrink-0" />}
+                      {job.status === "queued" && <Upload size={13} className="text-stone-300 flex-shrink-0" />}
+                      <span className="text-xs text-stone-700 truncate">{job.name}</span>
+                    </div>
+                    <span className="text-[11px] text-stone-400 tabular-nums flex-shrink-0">
+                      {formatBytes(job.sent)} / {formatBytes(job.size)}
+                    </span>
+                    {job.status === "uploading" && (
+                      <button
+                        onClick={() => cancelZipJob(job.name)}
+                        className="text-stone-300 hover:text-red-500"
+                        title="Annuler l'upload"
+                      >
+                        <XIcon size={13} />
+                      </button>
+                    )}
+                  </div>
+                  {(job.status === "uploading" || job.status === "queued") && (
+                    <div className="w-full h-1.5 bg-stone-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-500 rounded-full transition-all duration-300"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  )}
+                  {job.status === "uploading" && job.rateBps > 0 && (
+                    <p className="text-[10px] text-stone-400">
+                      {Math.round(pct)}% · {formatBytes(job.rateBps)}/s ·
+                      {Number.isFinite(job.etaSeconds) ? ` ${formatDuration(job.etaSeconds)} restant` : " calcul..."}
+                    </p>
+                  )}
+                  {job.status === "error" && (
+                    <p className="text-[11px] text-red-500">{job.error}</p>
+                  )}
+                  {job.status === "done" && (
+                    <p className="text-[11px] text-emerald-600">Upload terminé — extraction côté serveur.</p>
+                  )}
+                  {job.status === "cancelled" && (
+                    <p className="text-[11px] text-stone-400">Annulé</p>
+                  )}
+                </div>
+              );
+            })}
+            {zipJobs.some((j) => j.status === "done" || j.status === "error" || j.status === "cancelled") && (
+              <button
+                onClick={clearFinishedZips}
+                className="text-[11px] text-stone-400 hover:text-stone-600"
+              >
+                Effacer les uploads terminés
+              </button>
+            )}
+          </div>
+        )}
+
+        {zipPending > 0 && (
+          <p className="text-xs text-stone-400 flex items-center gap-1">
+            <Loader2 size={11} className="animate-spin" />
+            {zipPending} archive{zipPending > 1 ? "s" : ""} en cours d'extraction côté serveur
+          </p>
+        )}
       </div>
 
       {/* Analyze button for local-mode photos */}

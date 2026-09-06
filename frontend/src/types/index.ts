@@ -12,15 +12,60 @@ export interface Trip {
   center_lng: number;
   center_zoom: number;
   cover_photo_id: number | null;
+  enabled_views: string[];
+  default_view: string;
   created_at: string;
   photo_count: number;
   date_range_start: string | null;
   date_range_end: string | null;
 }
 
+export interface Folder {
+  id: number;
+  trip_id: number;
+  parent_id: number | null;
+  name: string;
+  description: string | null;
+  position: number;
+  photo_count: number;
+  cover_thumbnail: string | null;
+  created_at: string;
+}
+
+export interface TripAccess {
+  is_owner: boolean;
+  read_all: boolean;
+  download_all: boolean;
+  read_folders: number[];
+  download_folders: number[];
+}
+
+export type DownloadFormat = "web" | "original";
+
+export interface DownloadFormatStatus {
+  status: "idle" | "building" | "ready" | "stale" | "error";
+  size: number | null;
+  built_at: string | null;
+  photo_count: number | null;
+  available: boolean;
+}
+
+export interface TripDownloads {
+  web: DownloadFormatStatus;
+  original: DownloadFormatStatus;
+}
+
+export interface AdminUser {
+  id: number;
+  username: string;
+  created_at: string;
+  last_login_at: string | null;
+}
+
 export interface Photo {
   id: number;
   trip_id: number | null;
+  folder_id: number | null;
   filename: string;
   original_name: string;
   taken_at: string | null;
@@ -30,6 +75,7 @@ export interface Photo {
   category: string | null;
   ai_description: string | null;
   thumbnail_path: string | null;
+  web_path: string | null;
   processing_status: string;
   created_at: string;
 }
@@ -142,11 +188,12 @@ export interface LlamacppStatus {
   error?: string;
 }
 
-export type ViewMode = "map" | "timeline" | "upload" | "people" | "album" | "settings";
+export type ViewMode = "map" | "timeline" | "upload" | "people" | "album" | "folders" | "settings";
 
 export interface SessionInfo {
   authenticated: boolean;
   role: "admin" | "share" | null;
+  username?: string | null;
 }
 
 export interface Share {
@@ -157,6 +204,10 @@ export interface Share {
   has_password: boolean;
   expires_at: string | null;
   revoked: boolean;
+  can_download: boolean;
+  scope_all: boolean;
+  folder_ids: number[];
+  folder_names: string[];
   created_at: string;
   last_accessed_at: string | null;
 }

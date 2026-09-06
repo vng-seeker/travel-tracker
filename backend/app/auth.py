@@ -2,15 +2,16 @@
 
 Two kinds of session, both carried in one signed HttpOnly cookie:
 
-- **owner**  : `{"admin": true}` — full read/write on everything.
+- **admin**  : `{"admin": true, "user": "<username>"}` — one of the users in
+  the `users` table; full read/write on everything.
 - **visitor**: `{"shares": [share_id, ...]}` — read-only access to the trips
   whose share link they unlocked. The share ids are re-validated against the
   DB on every request, so revoking or expiring a link cuts access immediately,
   even for visitors who already unlocked it.
 
 The cookie is signed (HMAC-SHA256) but **not** encrypted; it only ever holds
-trip ids and a role flag, never secrets. Passwords (owner + per-share) are
-verified server-side. No third-party crypto deps — stdlib only.
+trip ids, the username, and a role flag — never secrets. Passwords are stored
+hashed (scrypt) in the `users` table. No third-party crypto deps — stdlib only.
 """
 import base64
 import hashlib
@@ -19,6 +20,7 @@ import json
 import logging
 import secrets
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -105,11 +107,37 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def verify_admin_password(password: str) -> bool:
-    """Constant-time check against the configured owner password."""
+def verify_user_credentials(db: Session, username: str, password: str):
+    """Look up the user and verify the password. Returns the User row on
+    success, None otherwise. Constant-time on the hash comparison (scrypt)."""
+    from .models import User
+    if not username or not password:
+        return None
+    user = db.query(User).filter(User.username == username).first()
+    if not user:
+        return None
+    if not verify_password(password, user.password_hash):
+        return None
+    return user
+
+
+def seed_initial_admin(db: Session) -> None:
+    """Create the `admin` user from ADMIN_PASSWORD on first boot (idempotent).
+
+    Once the user table has at least one row, the env var is ignored — admins
+    are managed through the UI. The legacy ADMIN_PASSWORD stays useful only
+    as a bootstrap secret.
+    """
+    from .models import User
     if not settings.admin_password:
-        return False
-    return hmac.compare_digest(password.encode(), settings.admin_password.encode())
+        return
+    existing = db.query(User).filter(User.username == "admin").first()
+    if existing:
+        return
+    user = User(username="admin", password_hash=hash_password(settings.admin_password))
+    db.add(user)
+    db.commit()
+    logger.info("Seeded initial admin user from ADMIN_PASSWORD")
 
 
 # ── session read / write ────────────────────────────────────
@@ -134,8 +162,11 @@ def _set_cookie(response: Response, payload: dict, max_age: int) -> None:
     )
 
 
-def login_owner(response: Response) -> None:
-    _set_cookie(response, {"admin": True}, settings.session_max_age)
+def login_owner(response: Response, username: str | None = None) -> None:
+    payload: dict = {"admin": True}
+    if username:
+        payload["user"] = username
+    _set_cookie(response, payload, settings.session_max_age)
 
 
 def grant_share(request: Request, response: Response, share_id: int) -> None:
@@ -159,22 +190,82 @@ def is_admin(session: dict) -> bool:
     return bool(session.get("admin"))
 
 
-def can_access_trip(db, session: dict, trip_id: int) -> bool:
-    """Owner sees everything. A visitor sees a trip only if one of the share
-    links they unlocked is still valid (not revoked, not expired) AND points to
-    this trip — checked against the DB so revocation takes effect immediately."""
+@dataclass
+class FolderAccess:
+    """What a session may do within one trip, resolved against live share rows.
+
+    `read_all`/`download_all` cover the whole event (incl. *unfiled* photos);
+    `read_folders`/`download_folders` are the specific folders unlocked by
+    folder-scoped shares. Download rights are tracked per-folder because a
+    visitor may hold one link granting download on folder A and another granting
+    read-only on folder B."""
+    is_owner: bool = False
+    read_all: bool = False
+    download_all: bool = False
+    read_folders: set[int] = field(default_factory=set)
+    download_folders: set[int] = field(default_factory=set)
+
+    def any_read(self) -> bool:
+        return self.is_owner or self.read_all or bool(self.read_folders)
+
+    def can_read_folder(self, folder_id: int) -> bool:
+        return self.is_owner or self.read_all or folder_id in self.read_folders
+
+    def can_download_folder(self, folder_id: int) -> bool:
+        return self.is_owner or self.download_all or folder_id in self.download_folders
+
+    def can_read_photo(self, folder_id: int | None) -> bool:
+        # An unfiled photo (folder_id is None) is only visible to whole-event grants.
+        if self.is_owner or self.read_all:
+            return True
+        return folder_id is not None and folder_id in self.read_folders
+
+    def can_download_photo(self, folder_id: int | None) -> bool:
+        if self.is_owner or self.download_all:
+            return True
+        return folder_id is not None and folder_id in self.download_folders
+
+
+def folder_access(db, session: dict, trip_id: int) -> FolderAccess:
+    """Resolve the session's read/download rights on a trip, per folder.
+
+    Share ids in the cookie are re-validated against the DB on every call, so a
+    revoked/expired link cuts access immediately. A `scope_all` share unlocks the
+    whole event; otherwise only the folders in `share_folders`."""
     if is_admin(session):
-        return True
+        return FolderAccess(is_owner=True, read_all=True, download_all=True)
+    fa = FolderAccess()
     share_ids = session.get("shares") or []
     if not share_ids:
-        return False
+        return fa
     from .models import TripShare  # local import avoids any import-order issues
     shares = (
         db.query(TripShare)
         .filter(TripShare.id.in_(share_ids), TripShare.trip_id == trip_id)
         .all()
     )
-    return any(s.is_valid() for s in shares)
+    from .services.folders import descendant_ids  # local import avoids import cycle
+    for s in shares:
+        if not s.is_valid():
+            continue
+        if s.scope_all:
+            fa.read_all = True
+            if s.can_download:
+                fa.download_all = True
+        else:
+            # A folder-scoped share grants its folders AND all their sub-folders.
+            fids = descendant_ids(db, trip_id, {f.id for f in s.folders})
+            fa.read_folders |= fids
+            if s.can_download:
+                fa.download_folders |= fids
+    return fa
+
+
+def can_access_trip(db, session: dict, trip_id: int) -> bool:
+    """True if the session has any read access to the trip (owner, whole-event
+    share, or a folder-scoped share). Fine-grained per-folder filtering is done
+    by callers via `folder_access`."""
+    return folder_access(db, session, trip_id).any_read()
 
 
 def require_admin(request: Request) -> dict:

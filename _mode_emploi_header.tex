@@ -1,0 +1,49 @@
+% En-tête LaTeX pour le mode d'emploi PDF — un peu de typo soignée.
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage[most]{tcolorbox}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{enumitem}
+
+\definecolor{accent}{HTML}{C8102E}      % rouge "vietnam-red" du projet
+\definecolor{accentdark}{HTML}{8B0000}
+\definecolor{soft}{HTML}{F5F4F1}
+\definecolor{softborder}{HTML}{E5E3DE}
+\definecolor{muted}{HTML}{6B6862}
+\definecolor{ink}{HTML}{262320}
+\definecolor{tipbg}{HTML}{FFF8E1}
+\definecolor{tipborder}{HTML}{F4D58F}
+
+% Polices: on garde celle par défaut de pandoc + xelatex (Latin Modern),
+% ce qui évite tout problème de fonte manquante.
+
+\color{ink}
+
+% Titres
+\titleformat{\section}
+  {\normalfont\Large\bfseries\color{accent}}{\thesection}{0.8em}{}
+\titleformat{\subsection}
+  {\normalfont\large\bfseries\color{accentdark}}{\thesubsection}{0.6em}{}
+
+% Listes plus aérées
+\setlist[itemize,1]{leftmargin=1.5em,itemsep=0.25em,topsep=0.4em}
+\setlist[enumerate,1]{leftmargin=1.6em,itemsep=0.3em,topsep=0.5em,label=\textbf{\color{accent}\arabic*.}}
+
+% En-tête / pied
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\small\color{muted}myNautilus — Mode d'emploi}
+\fancyfoot[R]{\small\color{muted}\thepage}
+
+% Bloc "astuce" pour les blockquotes
+\renewenvironment{quote}{%
+  \begin{tcolorbox}[colback=tipbg,colframe=tipborder,boxrule=0.6pt,arc=2mm,
+                    left=10pt,right=10pt,top=6pt,bottom=6pt,
+                    fontupper=\itshape\color{accentdark}]%
+}{%
+  \end{tcolorbox}%
+}
+
+\hypersetup{colorlinks=true,linkcolor=accent,urlcolor=accent}

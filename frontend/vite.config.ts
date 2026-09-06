@@ -15,6 +15,10 @@ export default defineConfig({
         target: "http://backend:8000",
         changeOrigin: true,
       },
+      "/photos_web": {
+        target: "http://backend:8000",
+        changeOrigin: true,
+      },
       "/thumbnails": {
         target: "http://backend:8000",
         changeOrigin: true,

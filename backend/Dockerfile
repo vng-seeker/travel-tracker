@@ -16,7 +16,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-RUN mkdir -p /app/data/photos /app/data/thumbnails /app/data/face_crops
+RUN mkdir -p /app/data/photos /app/data/thumbnails /app/data/photos_web \
+             /app/data/face_crops /app/data/downloads /app/data/zip_staging \
+             /app/data/upload_staging
 
 EXPOSE 8000
 

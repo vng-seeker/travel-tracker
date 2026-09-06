@@ -15,6 +15,9 @@ import {
   Settings,
   Share2,
   LogOut,
+  UserCog,
+  Download,
+  FolderTree,
 } from "lucide-react";
 import api from "./api/client";
 import TripDashboard from "./components/TripDashboard/TripDashboard";
@@ -25,9 +28,12 @@ import Timeline from "./components/Timeline/Timeline";
 import PhotoDetail from "./components/PhotoDetail/PhotoDetail";
 import People from "./components/People/People";
 import Album from "./components/Album/Album";
+import Folders from "./components/Folders/Folders";
 import SettingsPanel from "./components/Settings/Settings";
 import ShareManager from "./components/Shared/ShareManager";
-import type { Trip, Photo, DayInfo, TripStats, ViewMode } from "./types";
+import AccountsPanel from "./components/Auth/AccountsPanel";
+import DownloadsPanel from "./components/Downloads/DownloadsPanel";
+import type { Trip, Photo, DayInfo, TripStats, ViewMode, SessionInfo, Folder } from "./types";
 
 async function logout() {
   try {
@@ -42,6 +48,7 @@ const NAV_ITEMS: { id: ViewMode; label: string; icon: typeof Map }[] = [
   { id: "map", label: "Carte", icon: Map },
   { id: "timeline", label: "Journal", icon: BookOpen },
   { id: "album", label: "Album", icon: BookImage },
+  { id: "folders", label: "Dossiers", icon: FolderTree },
   { id: "people", label: "Personnes", icon: Users },
   { id: "upload", label: "Ajouter", icon: Upload },
   { id: "settings", label: "Paramètres", icon: Settings },
@@ -69,15 +76,25 @@ export default function App() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [days, setDays] = useState<DayInfo[]>([]);
   const [stats, setStats] = useState<TripStats | null>(null);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  // Target folder for new uploads (null = "Non classées"). Lives at App level so
+  // both the single-photo queue and the ZIP path can read it.
+  const [uploadFolderId, setUploadFolderId] = useState<number | null>(null);
+  const uploadFolderIdRef = useRef<number | null>(null);
   const [selectedPhoto, setSelectedPhoto] = useState<Photo | null>(null);
   const [showTripConfig, setShowTripConfig] = useState(false);
   const [showShareManager, setShowShareManager] = useState(false);
+  const [showAccounts, setShowAccounts] = useState(false);
+  const [showDownloads, setShowDownloads] = useState(false);
+  const [currentUsername, setCurrentUsername] = useState<string | null>(null);
 
   // Upload queue state (lives at App level to persist across tab switches)
   const [uploadFiles, setUploadFiles] = useState<UploadingFile[]>([]);
   const uploadFilesRef = useRef<UploadingFile[]>([]);
-  const [skipAi, setSkipAi] = useState(false);
-  const skipAiRef = useRef(false);
+  // Default = no AI: most uploads (wedding sharing, simple backup) don't need
+  // the LLM/face pipeline. Power users can still flip the toggle.
+  const [skipAi, setSkipAi] = useState(true);
+  const skipAiRef = useRef(true);
   const uploadProcessing = useRef(false);
   const uploadTripId = useRef<number | null>(null);
 
@@ -96,6 +113,10 @@ export default function App() {
 
   useEffect(() => {
     fetchTrips();
+    api
+      .get<SessionInfo>("/api/auth/session")
+      .then(({ data }) => setCurrentUsername(data.username ?? null))
+      .catch(() => setCurrentUsername(null));
   }, [fetchTrips]);
 
   const fetchPhotos = useCallback(async () => {
@@ -142,14 +163,27 @@ export default function App() {
     }
   }, [selectedTrip]);
 
+  const fetchFolders = useCallback(async () => {
+    if (!selectedTrip) return;
+    try {
+      const { data } = await api.get<Folder[]>(`/api/trips/${selectedTrip.id}/folders`);
+      setFolders(data);
+    } catch (err) {
+      console.error("Failed to fetch folders:", err);
+    }
+  }, [selectedTrip]);
+
+  useEffect(() => { uploadFolderIdRef.current = uploadFolderId; }, [uploadFolderId]);
+
   useEffect(() => {
     if (selectedTrip) {
       uploadTripId.current = selectedTrip.id;
       fetchPhotos();
       fetchDays();
       fetchStats();
+      fetchFolders();
     }
-  }, [selectedTrip, fetchPhotos, fetchDays, fetchStats]);
+  }, [selectedTrip, fetchPhotos, fetchDays, fetchStats, fetchFolders]);
 
   // ─── Processing status polling ───
   const pollProcessingStatus = useCallback(async () => {
@@ -210,7 +244,11 @@ export default function App() {
     formData.append("file", fileToUpload);
 
     try {
-      const url = `/api/trips/${tripId}/photos/upload${skipAiRef.current ? "?skip_ai=true" : ""}`;
+      const params = new URLSearchParams();
+      if (skipAiRef.current) params.set("skip_ai", "true");
+      if (uploadFolderIdRef.current != null) params.set("folder_id", String(uploadFolderIdRef.current));
+      const qs = params.toString();
+      const url = `/api/trips/${tripId}/photos/upload${qs ? `?${qs}` : ""}`;
       const { data } = await api.post(
         url,
         formData,
@@ -281,6 +319,14 @@ export default function App() {
     );
   }, []);
 
+  const handleCreateFolder = useCallback(async (name: string): Promise<Folder | null> => {
+    if (!selectedTrip) return null;
+    const { data } = await api.post<Folder>(`/api/trips/${selectedTrip.id}/folders`, { name });
+    await fetchFolders();
+    setUploadFolderId(data.id);
+    return data;
+  }, [selectedTrip, fetchFolders]);
+
   const handlePhotoUpdated = useCallback((updated: Photo) => {
     setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
     if (selectedPhoto && selectedPhoto.id === updated.id) {
@@ -301,10 +347,16 @@ export default function App() {
 
   const handleSelectTrip = (trip: Trip) => {
     setSelectedTrip(trip);
-    setView("map");
+    const enabled = trip.enabled_views ?? [];
+    const landing = enabled.includes(trip.default_view)
+      ? (trip.default_view as ViewMode)
+      : ((enabled[0] as ViewMode) ?? "upload");
+    setView(landing);
     setPhotos([]);
     setDays([]);
     setStats(null);
+    setFolders([]);
+    setUploadFolderId(null);
     uploadTripId.current = trip.id;
   };
 
@@ -313,6 +365,8 @@ export default function App() {
     setPhotos([]);
     setDays([]);
     setStats(null);
+    setFolders([]);
+    setUploadFolderId(null);
     fetchTrips();
   };
 
@@ -344,19 +398,35 @@ export default function App() {
   if (!selectedTrip) {
     return (
       <div className="relative">
-        <button
-          onClick={logout}
-          className="fixed top-4 right-4 z-40 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
-          title="Se déconnecter"
-        >
-          <LogOut size={15} />
-          <span className="hidden sm:inline">Déconnexion</span>
-        </button>
+        <div className="fixed top-4 right-4 z-40 flex items-center gap-2">
+          <button
+            onClick={() => setShowAccounts(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
+            title="Gérer les comptes administrateurs"
+          >
+            <UserCog size={15} />
+            <span className="hidden sm:inline">Comptes</span>
+          </button>
+          <button
+            onClick={logout}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
+            title="Se déconnecter"
+          >
+            <LogOut size={15} />
+            <span className="hidden sm:inline">Déconnexion</span>
+          </button>
+        </div>
         <TripDashboard
           trips={trips}
           onSelectTrip={handleSelectTrip}
           onTripsChange={fetchTrips}
         />
+        {showAccounts && (
+          <AccountsPanel
+            currentUsername={currentUsername}
+            onClose={() => setShowAccounts(false)}
+          />
+        )}
       </div>
     );
   }
@@ -424,6 +494,13 @@ export default function App() {
             >
               <Share2 size={16} />
             </button>
+            <button
+              onClick={() => setShowDownloads(true)}
+              className="p-1.5 rounded-lg hover:bg-stone-100 text-stone-300 hover:text-vietnam-red transition-colors"
+              title="Préparer les archives à télécharger"
+            >
+              <Download size={16} />
+            </button>
           </div>
 
           {stats && stats.total_photos > 0 && (
@@ -444,7 +521,12 @@ export default function App() {
           )}
 
           <nav className="flex bg-stone-100 rounded-lg p-0.5">
-            {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+            {NAV_ITEMS.filter(
+              (it) =>
+                it.id === "upload" ||
+                it.id === "settings" ||
+                (selectedTrip.enabled_views ?? []).includes(it.id),
+            ).map(({ id, label, icon: Icon }) => (
               <button
                 key={id}
                 onClick={() => setView(id)}
@@ -514,6 +596,21 @@ export default function App() {
           </div>
         )}
 
+        {view === "folders" && (
+          <div className="h-full overflow-y-auto p-4">
+            <div className="max-w-5xl mx-auto">
+              <Folders
+                tripId={selectedTrip.id}
+                folders={folders}
+                photos={photos}
+                onFoldersChanged={fetchFolders}
+                onPhotosChanged={() => { fetchPhotos(); fetchStats(); }}
+                onPhotoClick={setSelectedPhoto}
+              />
+            </div>
+          </div>
+        )}
+
         {view === "people" && (
           <div className="h-full overflow-y-auto p-4">
             <div className="max-w-3xl mx-auto">
@@ -531,8 +628,8 @@ export default function App() {
                 </h2>
                 <p className="text-stone-400 mt-1">
                   {skipAi
-                    ? "Mode local — les photos sont enregistrées sans appel IA (vous pourrez lancer l'analyse plus tard)"
-                    : "Uploadez vos photos — l'IA analysera, classera et détectera les visages en arrière-plan"
+                    ? "Mode sans IA — les photos (et ZIP) sont enregistrées telles quelles. Vous pourrez lancer l'analyse plus tard si besoin."
+                    : "Uploadez vos photos ou ZIP — l'IA analysera, classera et détectera les visages en arrière-plan"
                   }
                 </p>
               </div>
@@ -543,7 +640,11 @@ export default function App() {
                 skipAi={skipAi}
                 onToggleSkipAi={() => setSkipAi((v) => !v)}
                 tripId={selectedTrip.id}
-                onPhotosChanged={() => { fetchPhotos(); fetchDays(); fetchStats(); }}
+                folders={folders}
+                folderId={uploadFolderId}
+                onChangeFolder={setUploadFolderId}
+                onCreateFolder={handleCreateFolder}
+                onPhotosChanged={() => { fetchPhotos(); fetchDays(); fetchStats(); fetchFolders(); }}
               />
             </div>
           </div>
@@ -605,7 +706,18 @@ export default function App() {
         <ShareManager
           tripId={selectedTrip.id}
           tripName={selectedTrip.name}
+          folders={folders}
           onClose={() => setShowShareManager(false)}
+        />
+      )}
+
+      {showDownloads && (
+        <DownloadsPanel
+          tripId={selectedTrip.id}
+          tripName={selectedTrip.name}
+          isAdmin
+          folders={folders}
+          onClose={() => setShowDownloads(false)}
         />
       )}
 

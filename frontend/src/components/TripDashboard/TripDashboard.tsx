@@ -75,7 +75,7 @@ export default function TripDashboard({
           <div className="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-gradient-to-br from-vietnam-red to-red-700 mb-4">
             <Plane size={28} className="text-white" />
           </div>
-          <h1 className="text-3xl font-bold text-stone-800">Travel Tracker</h1>
+          <h1 className="text-3xl font-bold text-stone-800">myNautilus</h1>
           <p className="text-stone-400 mt-2">
             Vos voyages, vos souvenirs, racontés par l'IA
           </p>
@@ -94,7 +94,7 @@ export default function TripDashboard({
               />
             </div>
             <span className="text-sm font-medium text-stone-400 group-hover:text-stone-600">
-              Nouveau voyage
+              Nouveau dossier
             </span>
           </button>
 

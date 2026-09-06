@@ -1,12 +1,123 @@
 import { useCallback, useEffect, useState } from "react";
-import { Map as MapIcon, BookOpen, MapPin, Lock, Loader2, X, ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  Map as MapIcon, BookOpen, BookImage, FolderTree, MapPin, Lock, Loader2, X, ChevronLeft, ChevronRight,
+  ChevronDown, ChevronUp, Calendar, Image as ImageIcon, Download, Folder as FolderIcon, Play,
+} from "lucide-react";
 import api from "../../api/client";
 import TripMap from "../Map/TripMap";
-import type { Trip, Photo, ShareInfo } from "../../types";
+import DownloadsPanel from "../Downloads/DownloadsPanel";
+import AlbumPresentation from "../Album/AlbumPresentation";
+import { buildFolderTree } from "../../utils/folderTree";
+import type {
+  Trip, Photo, DayInfo, ShareInfo, TripAccess, Folder, SavedAlbumSummary, SavedAlbumFull,
+} from "../../types";
 
 const SKIP = { headers: { "x-mn-skip-auth-redirect": "1" } };
 
 type Phase = "loading" | "locked" | "ready" | "invalid";
+type SharedView = "map" | "timeline" | "album" | "folders";
+
+// Visitor-facing menus, in display order. Filtered by the trip's enabled_views.
+const VISITOR_VIEWS: { id: SharedView; label: string; icon: typeof MapIcon }[] = [
+  { id: "timeline", label: "Journal", icon: BookOpen },
+  { id: "map", label: "Carte", icon: MapIcon },
+  { id: "folders", label: "Dossiers", icon: FolderTree },
+  { id: "album", label: "Album", icon: BookImage },
+];
+
+function formatDay(dateStr: string): string {
+  return new Date(dateStr + "T00:00:00").toLocaleDateString("fr-FR", {
+    weekday: "long",
+    day: "numeric",
+    month: "long",
+  });
+}
+
+// Read-only day card: date, locations, AI summary, and that day's photos.
+function SharedDayCard({
+  day,
+  photos,
+  onPhotoClick,
+}: {
+  day: DayInfo;
+  photos: Photo[];
+  onPhotoClick: (p: Photo) => void;
+}) {
+  const [expanded, setExpanded] = useState(true);
+
+  const dayPhotos = photos
+    .filter((p) => p.taken_at?.startsWith(day.day))
+    .sort((a, b) => new Date(a.taken_at!).getTime() - new Date(b.taken_at!).getTime());
+
+  const locations = [...new Set(dayPhotos.map((p) => p.location_name).filter(Boolean))];
+
+  return (
+    <div className="bg-white rounded-2xl border border-stone-200 overflow-hidden shadow-sm">
+      <button
+        onClick={() => setExpanded(!expanded)}
+        className="w-full flex items-center justify-between p-5 hover:bg-stone-50 transition-colors"
+      >
+        <div className="flex items-center gap-3">
+          <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-vietnam-red to-red-700 flex items-center justify-center text-white">
+            <Calendar size={20} />
+          </div>
+          <div className="text-left">
+            <h3 className="font-semibold text-stone-800 capitalize">{formatDay(day.day)}</h3>
+            <div className="flex items-center gap-3 text-xs text-stone-400 mt-0.5">
+              <span className="flex items-center gap-1">
+                <ImageIcon size={12} />
+                {day.photo_count} photo{day.photo_count > 1 ? "s" : ""}
+              </span>
+              {locations.length > 0 && (
+                <span className="flex items-center gap-1">
+                  <MapPin size={12} />
+                  {locations.slice(0, 2).join(", ")}
+                </span>
+              )}
+            </div>
+          </div>
+        </div>
+        {expanded ? (
+          <ChevronUp size={20} className="text-stone-400" />
+        ) : (
+          <ChevronDown size={20} className="text-stone-400" />
+        )}
+      </button>
+
+      {expanded && (
+        <div className="px-5 pb-5 space-y-4">
+          {day.summary && (
+            <div className="bg-amber-50 border border-amber-100 rounded-xl p-4">
+              <p className="text-sm text-stone-700 leading-relaxed italic">{day.summary}</p>
+            </div>
+          )}
+
+          <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 gap-2">
+            {dayPhotos.map((photo) => (
+              <button
+                key={photo.id}
+                onClick={() => onPhotoClick(photo)}
+                className="group relative aspect-square rounded-lg overflow-hidden"
+              >
+                <img
+                  src={photo.thumbnail_path ? `/thumbnails/${photo.thumbnail_path}` : `/photos/${photo.filename}`}
+                  alt={photo.location_name || ""}
+                  loading="lazy"
+                  className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
+                />
+                {photo.location_name && (
+                  <span className="absolute bottom-1 left-1 right-1 text-[10px] text-white truncate opacity-0 group-hover:opacity-100 transition-opacity">
+                    {photo.location_name}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 
 export default function SharedTrip({ token }: { token: string }) {
   const [phase, setPhase] = useState<Phase>("loading");
@@ -17,10 +128,21 @@ export default function SharedTrip({ token }: { token: string }) {
 
   const [trip, setTrip] = useState<Trip | null>(null);
   const [photos, setPhotos] = useState<Photo[]>([]);
-  const [view, setView] = useState<"map" | "timeline">("map");
+  const [days, setDays] = useState<DayInfo[]>([]);
+  const [folders, setFolders] = useState<Folder[]>([]);
+  const [albums, setAlbums] = useState<SavedAlbumSummary[]>([]);
+  const [access, setAccess] = useState<TripAccess | null>(null);
+  const [view, setView] = useState<SharedView>("timeline");
   const [selected, setSelected] = useState<Photo | null>(null);
+  const [folderFilter, setFolderFilter] = useState<number | null>(null); // null = all (folders view)
+  const [presenting, setPresenting] = useState<SavedAlbumFull | null>(null);
+  const [showDownloads, setShowDownloads] = useState(false);
 
-  // Load the trip + photos once we have access (cookie present).
+  const canDownload = !!access && (access.download_all || access.download_folders.length > 0);
+  const enabledViews = trip?.enabled_views ?? [];
+  const availableViews = VISITOR_VIEWS.filter((v) => enabledViews.includes(v.id));
+
+  // Load the trip + photos + days once we have access (cookie present).
   const loadTrip = useCallback(async () => {
     try {
       const { data: t } = await api.get<Trip>(`/api/shares/${token}/trip`, SKIP);
@@ -36,6 +158,26 @@ export default function SharedTrip({ token }: { token: string }) {
         if (data.length < pageSize) break;
       }
       setPhotos(all);
+      const { data: d } = await api.get<DayInfo[]>(`/api/trips/${t.id}/days`, SKIP);
+      setDays(d);
+      const [{ data: acc }, { data: fld }] = await Promise.all([
+        api.get<TripAccess>(`/api/trips/${t.id}/access`, SKIP),
+        api.get<Folder[]>(`/api/trips/${t.id}/folders`, SKIP),
+      ]);
+      setAccess(acc);
+      setFolders(fld);
+
+      const enabled = t.enabled_views ?? [];
+      const allowed = VISITOR_VIEWS.map((v) => v.id).filter((id) => enabled.includes(id));
+      setView((allowed.includes(t.default_view as SharedView) ? t.default_view : allowed[0] || "timeline") as SharedView);
+      if (enabled.includes("album")) {
+        try {
+          const { data: alb } = await api.get<SavedAlbumSummary[]>(`/api/trips/${t.id}/albums`, SKIP);
+          setAlbums(alb);
+        } catch {
+          setAlbums([]);
+        }
+      }
       setPhase("ready");
     } catch {
       // Not yet unlocked (401) — fall back to the lock screen.
@@ -43,8 +185,6 @@ export default function SharedTrip({ token }: { token: string }) {
     }
   }, [token]);
 
-  // Initial: fetch share metadata, then try to load the trip (in case the
-  // visitor already unlocked it, or it has no password).
   useEffect(() => {
     (async () => {
       try {
@@ -53,6 +193,18 @@ export default function SharedTrip({ token }: { token: string }) {
         if (!data.valid) {
           setPhase("invalid");
           return;
+        }
+        // Pas de mot de passe sur ce lien → on déverrouille automatiquement
+        // pour ne pas montrer un écran "saisissez le mot de passe" vide. Le
+        // serveur exige quand même un POST /unlock pour poser le cookie de
+        // visiteur, donc on l'envoie sans password avant d'aller plus loin.
+        if (!data.requires_password) {
+          try {
+            await api.post(`/api/shares/${token}/unlock`, { password: null }, SKIP);
+          } catch {
+            // Si l'unlock échoue (lien révoqué entre-temps, etc.), loadTrip()
+            // basculera proprement vers "locked" ou "invalid".
+          }
         }
         await loadTrip();
       } catch {
@@ -77,14 +229,35 @@ export default function SharedTrip({ token }: { token: string }) {
     }
   };
 
-  const navigate = (dir: 1 | -1) => {
+  const openAlbum = useCallback(async (albumId: number) => {
+    try {
+      const { data } = await api.get<SavedAlbumFull>(`/api/albums/${albumId}`, SKIP);
+      setPresenting(data);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const navigate = useCallback((dir: 1 | -1) => {
     setSelected((cur) => {
       if (!cur) return cur;
       const idx = photos.findIndex((p) => p.id === cur.id);
       if (idx === -1) return cur;
       return photos[idx + dir] ?? cur;
     });
-  };
+  }, [photos]);
+
+  // Keyboard navigation in the lightbox (←/→ to move, Esc to close).
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft") navigate(-1);
+      else if (e.key === "ArrowRight") navigate(1);
+      else if (e.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected, navigate]);
 
   if (phase === "loading") {
     return (
@@ -153,25 +326,54 @@ export default function SharedTrip({ token }: { token: string }) {
               <span className="ml-2 text-stone-300">· {photos.length} photos · partagé en lecture seule</span>
             </p>
           </div>
-          <nav className="flex bg-stone-100 rounded-lg p-0.5">
-            {([
-              { id: "map" as const, label: "Carte", icon: MapIcon },
-              { id: "timeline" as const, label: "Journal", icon: BookOpen },
-            ]).map(({ id, label, icon: Icon }) => (
+          <div className="flex items-center gap-2">
+            {canDownload && (
               <button
-                key={id}
-                onClick={() => setView(id)}
-                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${
-                  view === id ? "bg-white text-vietnam-red shadow-sm" : "text-stone-500 hover:text-stone-700"
-                }`}
+                onClick={() => setShowDownloads(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-stone-200 text-stone-500 hover:text-vietnam-red hover:bg-stone-50 text-sm"
+                title="Télécharger les photos"
               >
-                <Icon size={16} />
-                <span className="hidden sm:inline">{label}</span>
+                <Download size={15} />
+                <span className="hidden sm:inline">Télécharger</span>
               </button>
-            ))}
-          </nav>
+            )}
+            <nav className="flex bg-stone-100 rounded-lg p-0.5">
+              {availableViews.map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setView(id)}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-sm font-medium transition-all ${
+                    view === id ? "bg-white text-vietnam-red shadow-sm" : "text-stone-500 hover:text-stone-700"
+                  }`}
+                >
+                  <Icon size={16} />
+                  <span className="hidden sm:inline">{label}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
         </div>
       </header>
+
+      {showDownloads && trip && (
+        <DownloadsPanel
+          tripId={trip.id}
+          tripName={trip.name}
+          isShare
+          shareToken={token}
+          folders={folders}
+          onClose={() => setShowDownloads(false)}
+        />
+      )}
+
+      {presenting && (
+        <AlbumPresentation
+          photos={presenting.photos}
+          title={presenting.title}
+          description={presenting.description || ""}
+          onClose={() => setPresenting(null)}
+        />
+      )}
 
       <main className="flex-1 overflow-hidden">
         {view === "map" && (
@@ -190,21 +392,93 @@ export default function SharedTrip({ token }: { token: string }) {
 
         {view === "timeline" && (
           <div className="h-full overflow-y-auto p-4">
-            <div className="max-w-4xl mx-auto grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2">
-              {photos.map((p) => (
+            <div className="max-w-3xl mx-auto space-y-4">
+              {days.length === 0 ? (
+                <div className="text-center py-16">
+                  <Calendar size={48} className="mx-auto text-stone-300 mb-4" />
+                  <p className="text-stone-400 text-lg">Aucune journée à afficher</p>
+                </div>
+              ) : (
+                days.map((day) => (
+                  <SharedDayCard key={day.day} day={day} photos={photos} onPhotoClick={setSelected} />
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {view === "folders" && (
+          <div className="h-full overflow-y-auto p-4">
+            <div className="max-w-5xl mx-auto space-y-4">
+              <div className="flex flex-wrap gap-1.5">
                 <button
-                  key={p.id}
-                  onClick={() => setSelected(p)}
-                  className="aspect-square overflow-hidden rounded-lg bg-stone-100 hover:opacity-90 transition-opacity"
+                  onClick={() => setFolderFilter(null)}
+                  className={`px-2.5 py-1 rounded-lg text-xs ${folderFilter === null ? "bg-vietnam-red text-white" : "bg-stone-100 text-stone-600 hover:bg-stone-200"}`}
                 >
-                  <img
-                    src={p.thumbnail_path ? `/thumbnails/${p.thumbnail_path}` : `/photos/${p.filename}`}
-                    alt={p.location_name || ""}
-                    loading="lazy"
-                    className="w-full h-full object-cover"
-                  />
+                  Toutes
                 </button>
-              ))}
+                {buildFolderTree(folders).map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setFolderFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-lg text-xs flex items-center gap-1 ${folderFilter === f.id ? "bg-vietnam-red text-white" : "bg-stone-100 text-stone-600 hover:bg-stone-200"}`}
+                  >
+                    <FolderIcon size={11} />{"— ".repeat(f.depth)}{f.name}
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2">
+                {(folderFilter === null ? photos : photos.filter((p) => p.folder_id === folderFilter)).map((photo) => (
+                  <button
+                    key={photo.id}
+                    onClick={() => setSelected(photo)}
+                    className="aspect-square rounded-lg overflow-hidden group"
+                  >
+                    <img
+                      src={photo.thumbnail_path ? `/thumbnails/${photo.thumbnail_path}` : `/photos_web/${photo.web_path}`}
+                      alt={photo.location_name || ""}
+                      loading="lazy"
+                      className="w-full h-full object-cover transition-transform group-hover:scale-105"
+                    />
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {view === "album" && (
+          <div className="h-full overflow-y-auto p-4">
+            <div className="max-w-4xl mx-auto">
+              {albums.length === 0 ? (
+                <div className="text-center py-16 text-stone-400">
+                  <BookImage size={40} className="mx-auto mb-3 text-stone-300" />
+                  Aucun album partagé.
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  {albums.map((a) => (
+                    <button
+                      key={a.id}
+                      onClick={() => openAlbum(a.id)}
+                      className="text-left bg-white rounded-2xl border border-stone-200 overflow-hidden shadow-sm hover:shadow-md transition-all"
+                    >
+                      <div className="h-36 bg-stone-100 relative">
+                        {a.cover_thumbnail && (
+                          <img src={`/thumbnails/${a.cover_thumbnail}`} alt="" className="w-full h-full object-cover" />
+                        )}
+                        <span className="absolute inset-0 flex items-center justify-center bg-black/20 opacity-0 hover:opacity-100 transition-opacity">
+                          <Play size={28} className="text-white" />
+                        </span>
+                      </div>
+                      <div className="p-3">
+                        <p className="font-album text-stone-800 truncate">{a.title}</p>
+                        <p className="text-xs text-stone-400">{a.photo_count} photos</p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -236,7 +510,7 @@ export default function SharedTrip({ token }: { token: string }) {
             )}
             <figure className="max-w-[90vw] max-h-[90vh] flex flex-col items-center" onClick={(e) => e.stopPropagation()}>
               <img
-                src={`/photos/${selected.filename}`}
+                src={selected.web_path ? `/photos_web/${selected.web_path}` : `/thumbnails/${selected.thumbnail_path}`}
                 alt={selected.location_name || ""}
                 className="max-w-[90vw] max-h-[80vh] object-contain rounded-lg"
               />

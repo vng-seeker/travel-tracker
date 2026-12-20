@@ -59,6 +59,10 @@ class Settings(BaseSettings):
     famileo_base_url: str = "https://www.famileo.com"
     famileo_email: str = ""
     famileo_password: str = ""
+    # Target family when the account belongs to several. Pick by family code
+    # (preferred — stable, what the user knows) or pad id. Empty = first pad.
+    famileo_family_code: str = ""
+    famileo_pad_id: str = ""
     # Fallback session (Playwright/browser-exported cookies) when direct login
     # is refused by reCAPTCHA. A JSON list of {name,value,domain,path}.
     famileo_session_path: str = "./data/famileo/famileo_session.json"

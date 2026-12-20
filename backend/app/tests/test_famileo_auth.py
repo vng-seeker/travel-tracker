@@ -38,6 +38,35 @@ def test_get_pad_id_raises_on_401():
             fp.get_pad_id(c)
 
 
+def _multi_pads():
+    return httpx.Response(200, json={"pads": [
+        {"pad_id": 95389, "family_code": "ypvht4", "pad_name": "BOUR"},
+        {"pad_id": 713004, "family_code": "rwefpr", "pad_name": "Vervaeke"},
+    ]})
+
+
+def test_get_pad_id_selects_configured_family_code(monkeypatch):
+    monkeypatch.setattr(settings, "famileo_family_code", "rwefpr")
+    monkeypatch.setattr(settings, "famileo_pad_id", "")
+    with _client(lambda r: _multi_pads()) as c:
+        assert fp.get_pad_id(c) == "713004"
+
+
+def test_get_pad_id_raises_when_configured_family_absent(monkeypatch):
+    monkeypatch.setattr(settings, "famileo_family_code", "zzzzzz")
+    monkeypatch.setattr(settings, "famileo_pad_id", "")
+    with _client(lambda r: _multi_pads()) as c:
+        with pytest.raises(fp.FamileoError):
+            fp.get_pad_id(c)
+
+
+def test_get_pad_id_defaults_to_first_without_config(monkeypatch):
+    monkeypatch.setattr(settings, "famileo_family_code", "")
+    monkeypatch.setattr(settings, "famileo_pad_id", "")
+    with _client(lambda r: _multi_pads()) as c:
+        assert fp.get_pad_id(c) == "95389"
+
+
 def _pad_ok():
     return httpx.Response(200, json={"pads": [{"pad_id": "777"}]})
 

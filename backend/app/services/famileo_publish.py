@@ -366,4 +366,22 @@ def get_pad_id(client: httpx.Client) -> str:
     pads = payload.get("pads") if isinstance(payload, dict) else payload
     if not pads:
         raise FamileoError("Aucun pad Famileo trouvé pour cette session.")
+
+    # When the account belongs to several families, never guess: pick the
+    # configured one and fail loudly if it's absent (so we never post to the
+    # wrong family).
+    want_code = (settings.famileo_family_code or "").strip()
+    want_id = (settings.famileo_pad_id or "").strip()
+    if want_code:
+        match = next((p for p in pads if str(p.get("family_code")) == want_code), None)
+        if match is None:
+            raise FamileoError(
+                f"Famille Famileo « {want_code} » introuvable pour ce compte."
+            )
+        return str(match["pad_id"])
+    if want_id:
+        match = next((p for p in pads if str(p.get("pad_id")) == want_id), None)
+        if match is None:
+            raise FamileoError(f"Pad Famileo {want_id} introuvable pour ce compte.")
+        return str(match["pad_id"])
     return str(pads[0]["pad_id"])

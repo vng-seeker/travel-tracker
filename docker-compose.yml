@@ -35,6 +35,9 @@ services:
       # Famileo publishing credentials (www.famileo.com login).
       - FAMILEO_EMAIL=${FAMILEO_EMAIL:-}
       - FAMILEO_PASSWORD=${FAMILEO_PASSWORD:-}
+      # Target family (the account belongs to several). Default = Vervaeke pad.
+      - FAMILEO_FAMILY_CODE=${FAMILEO_FAMILY_CODE:-rwefpr}
+      - FAMILEO_PAD_ID=${FAMILEO_PAD_ID:-}
     restart: unless-stopped
 
   frontend:

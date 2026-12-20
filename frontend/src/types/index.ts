@@ -214,6 +214,16 @@ export interface FamileoMoment {
   photos: FamileoPhoto[];
 }
 
+export interface GazetteFace {
+  face_id: number;
+  famileo_photo_id: number | null;
+  crop_path: string | null;
+  person_id: number | null;
+  person_name: string | null;
+  role: string | null;
+  confirmed: boolean;
+}
+
 export interface FamileoEdition {
   closing_date: string | null;
   closing_label: string | null;

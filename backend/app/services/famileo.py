@@ -196,6 +196,68 @@ def generate_token_plaintext() -> str:
     return secrets.token_urlsafe(32)
 
 
+def global_known_people(db: Session) -> list[dict]:
+    """All identities with their face embeddings, from every source (trip +
+    gazette). Shape expected by ``find_matching_person``:
+    ``[{"person_id": int, "embeddings": [bytes, ...]}]``. The single source of
+    truth for who the matcher may recognise, app-wide."""
+    from ..models import Person, Face
+
+    result = []
+    for person in db.query(Person).all():
+        embeddings = [
+            f.embedding
+            for f in db.query(Face).filter(Face.person_id == person.id).all()
+            if f.embedding
+        ]
+        if embeddings:
+            result.append({"person_id": person.id, "embeddings": embeddings})
+    return result
+
+
+def detect_and_store_famileo_faces(db: Session, photo, known_people=None) -> int:
+    """Detect faces on a gazette photo, store them (``famileo_photo_id``) with
+    their embeddings, and auto-match against ``known_people`` (``confirmed=False``
+    — a name only reaches a caption once the owner confirms it). Idempotent:
+    no-op if the photo already has faces. Crash-proof: returns 0 on any error.
+    Returns the number of faces stored. ``known_people`` defaults to the global
+    identity set."""
+    from ..models import Face
+    from .face_detection import detect_faces, find_matching_person
+
+    existing = db.query(Face).filter(Face.famileo_photo_id == photo.id).count()
+    if existing:
+        return existing
+
+    src = Path(settings.famileo_storage_path) / photo.filename
+    try:
+        detected = detect_faces(str(src))
+    except Exception:
+        logger.warning("Face detection failed for gazette photo %s", photo.id, exc_info=True)
+        detected = []
+
+    if known_people is None:
+        known_people = global_known_people(db)
+
+    for fd in detected:
+        pid = find_matching_person(fd["embedding"], known_people) if known_people else None
+        db.add(Face(
+            famileo_photo_id=photo.id,
+            person_id=pid,
+            confirmed=False,
+            embedding=fd["embedding"],
+            crop_path=fd.get("crop_path"),
+            bbox_x=fd.get("bbox_x", 0),
+            bbox_y=fd.get("bbox_y", 0),
+            bbox_w=fd.get("bbox_w", 0),
+            bbox_h=fd.get("bbox_h", 0),
+            confidence=fd.get("confidence", 0),
+        ))
+    photo.face_count = len(detected)
+    db.flush()
+    return len(detected)
+
+
 def prepare_edition(closing: date) -> int:
     """Build (or rebuild) the draft for the edition closing on `closing`.
 
@@ -208,7 +270,6 @@ def prepare_edition(closing: date) -> int:
     from ..database import SessionLocal
     from ..models import FamileoPhoto, GazetteEdition, GazetteMoment
     from . import famileo_select as sel
-    from .face_detection import count_faces
 
     start, end = period_bounds(closing)
     with SessionLocal() as db:
@@ -236,8 +297,15 @@ def prepare_edition(closing: date) -> int:
                     p.width = sig["width"]
                 if sig["height"]:
                     p.height = sig["height"]
-                p.face_count = count_faces(src)
                 p.processing_status = "done"
+        db.commit()
+
+        # Face recognition on the gazette photos (identities shared with trips):
+        # stores faces + embeddings, sets face_count (used by selection below),
+        # and auto-matches against known people (unconfirmed). Idempotent.
+        known = global_known_people(db)
+        for p in in_period:
+            detect_and_store_famileo_faces(db, p, known_people=known)
         db.commit()
 
         cands = [

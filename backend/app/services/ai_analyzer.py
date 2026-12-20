@@ -113,7 +113,7 @@ def _text_from_response(response) -> str:
     return "\n".join(parts).strip()
 
 
-async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 1536) -> str:
+async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 1536, with_stop_reason: bool = False):
     client = _get_anthropic_client()
     response = await _call_anthropic_with_retry(
         lambda: client.messages.create(
@@ -129,7 +129,10 @@ async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_t
         ),
         timeout=45.0,
     )
-    return _text_from_response(response)
+    text = _text_from_response(response)
+    if with_stop_reason:
+        return text, getattr(response, "stop_reason", None)
+    return text
 
 
 async def _anthropic_text(prompt: str, max_tokens: int = 2048) -> str:
@@ -386,13 +389,16 @@ async def generate_famileo_caption(
     date_str: str | None = None,
     city: str | None = None,
     context: str | None = None,
+    people: list[dict] | None = None,
+    family_note: str | None = None,
 ) -> str:
     """A warm 2-3 sentence French caption for a family gazette (grandparents).
 
-    Receives only the photo, its date, the CITY (never GPS), and the owner's
-    optional free-text context. Invents nothing: descriptive when unsure. Vision
-    always goes through Anthropic (settings.claude_model = Sonnet). Returns "" on
-    any failure so the caller can fall back gracefully.
+    Receives the photo, its date, the CITY (never GPS), the owner's optional
+    free-text context, the CONFIRMED people present (``[{name, role,
+    description}]``) and a lasting family note. Invents nothing: names only the
+    people it is given; descriptive otherwise. Vision always goes through
+    Anthropic (settings.claude_model = Sonnet). Returns "" on any failure.
     """
     if not settings.anthropic_api_key:
         return ""
@@ -407,11 +413,21 @@ async def generate_famileo_caption(
         lines.append(f"Lieu : {city}.")
     if context:
         lines.append(f"Contexte fourni par la famille : {context}")
+    if family_note:
+        lines.append(f"Profil de la famille (contexte durable) : {family_note}")
+    if people:
+        who = ", ".join(
+            p["name"] + (f" ({p['role']})" if p.get("role") else "")
+            for p in people if p.get("name")
+        )
+        if who:
+            lines.append(f"Personnes présentes sur la photo (reconnues) : {who}.")
     lines += [
         "",
         "Consignes :",
         "- 2 à 3 phrases, en français, ton chaleureux et simple.",
-        "- N'invente AUCUN fait : pas de prénoms, de lieux ni d'événements qui ne te sont pas donnés. Dans le doute, reste purement descriptif.",
+        "- Tu PEUX nommer les personnes de la liste « Personnes présentes » ci-dessus.",
+        "- Le profil de la famille est un CONTEXTE durable (prénoms, animaux, habitudes) : sers-t'en pour comprendre la scène, mais n'affirme la présence d'une personne que si elle figure dans « Personnes présentes ». N'invente AUCUN autre prénom, lieu ni événement. Dans le doute, reste purement descriptif.",
         "- Pas de guillemets, pas de préambule ni de titre : écris seulement la légende.",
     ]
     prompt = "\n".join(lines)
@@ -421,7 +437,14 @@ async def generate_famileo_caption(
         # Claude 5 (Sonnet 5.5) reasons internally first: the budget must cover the
         # thinking AND the caption, or the whole allowance is spent thinking and the
         # text comes back empty. 300 was too small; give it real headroom.
-        raw = await _anthropic_vision(image_data, media_type, prompt, max_tokens=1536)
+        raw, stop_reason = await _anthropic_vision(image_data, media_type, prompt, max_tokens=1536, with_stop_reason=True)
+        if stop_reason == "max_tokens":
+            # Caption got cut off — never publish a truncated legend. Retry once
+            # with a larger budget (cf. the 2026-12-20 truncation incident).
+            logger.warning("Famileo caption truncated (max_tokens) for %s, retrying larger", file_path)
+            raw2, stop2 = await _anthropic_vision(image_data, media_type, prompt, max_tokens=3072, with_stop_reason=True)
+            if stop2 != "max_tokens" or len(raw2) > len(raw):
+                raw = raw2
         return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip().strip('"').strip()
     except (asyncio.TimeoutError, httpx.TimeoutException):
         logger.warning("Famileo caption timed out for %s", file_path)

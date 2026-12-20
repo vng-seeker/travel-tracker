@@ -12,13 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import func, distinct, text
+from sqlalchemy import func, distinct, text, or_
 import secrets
 
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare, User, Upload, Folder, ShareFolder
-from .models import FamileoToken, FamileoPhoto, GazetteEdition, GazetteMoment
+from .models import FamileoToken, FamileoPhoto, GazetteEdition, GazetteMoment, GazetteSettings
 from . import auth
 from .schemas import (
     TripCreate, TripUpdate, TripOut,
@@ -32,7 +32,7 @@ from .schemas import (
     AppSettingsOut, AppSettingsUpdate,
     FamileoIngestResponse,
     FamileoPhotoOut, FamileoMomentOut, FamileoEditionOut,
-    FamileoPhotoPatch, FamileoMomentPatch,
+    FamileoPhotoPatch, FamileoMomentPatch, FamilyNotePayload, NameFacePayload,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
     UserCreate, UserPasswordUpdate, UserOut,
     DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
@@ -142,6 +142,99 @@ async def serve_web_photo(filename: str, request: Request):
 async def serve_face_crop(filename: str, _: dict = Depends(auth.require_admin)):
     # Facial recognition crops are owner-only; never exposed through shares.
     return FileResponse(_safe_media_path(settings.face_crop_path, filename), headers=_MEDIA_CACHE)
+
+
+_FACES_CREATE = """CREATE TABLE {name} (
+    id INTEGER NOT NULL PRIMARY KEY,
+    photo_id INTEGER,
+    famileo_photo_id INTEGER,
+    person_id INTEGER,
+    confirmed BOOLEAN DEFAULT 0,
+    embedding BLOB,
+    crop_path VARCHAR(500),
+    bbox_x FLOAT,
+    bbox_y FLOAT,
+    bbox_w FLOAT,
+    bbox_h FLOAT,
+    confidence FLOAT,
+    created_at DATETIME,
+    FOREIGN KEY(photo_id) REFERENCES photos(id) ON DELETE CASCADE,
+    FOREIGN KEY(famileo_photo_id) REFERENCES famileo_photos(id) ON DELETE CASCADE,
+    FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE SET NULL
+)"""
+
+_PEOPLE_CREATE = """CREATE TABLE {name} (
+    id INTEGER NOT NULL PRIMARY KEY,
+    trip_id INTEGER,
+    name VARCHAR(255),
+    role VARCHAR(255),
+    description TEXT,
+    created_at DATETIME,
+    FOREIGN KEY(trip_id) REFERENCES trips(id)
+)"""
+
+
+def _migrate_identity_globalization(conn):
+    """Identity-globalization refonte: make ``people.trip_id`` and
+    ``faces.photo_id`` nullable, and add ``faces.famileo_photo_id`` +
+    ``faces.confirmed``. SQLite enforces NOT NULL, so relaxing it needs a table
+    rebuild (CREATE new + copy + DROP + RENAME + recreate indexes). Guarded by
+    PRAGMA so it's idempotent. FK enforcement is OFF on this app's connections,
+    so DROP/RENAME don't touch referencing tables.
+    """
+    # Defensive: a destructive rebuild must never let FK enforcement rewrite or
+    # cascade references, even if a future change hardens connections with
+    # foreign_keys=ON. OFF is the current default (database.py), set it anyway.
+    conn.execute(text("PRAGMA foreign_keys=OFF"))
+
+    def info(table):
+        return {row[1]: row for row in conn.execute(text(f"PRAGMA table_info({table})"))}
+
+    # --- faces: rebuild to drop NOT NULL on photo_id, add new columns ---
+    faces = info("faces")
+    if faces:
+        photo_notnull = faces.get("photo_id") is not None and faces["photo_id"][3] == 1
+        if photo_notnull:
+            fam_src = "famileo_photo_id" if "famileo_photo_id" in faces else "NULL"
+            conf_src = "confirmed" if "confirmed" in faces else "0"
+            conn.execute(text(_FACES_CREATE.format(name="faces_new")))
+            conn.execute(text(
+                "INSERT INTO faces_new (id, photo_id, person_id, embedding, crop_path, "
+                "bbox_x, bbox_y, bbox_w, bbox_h, confidence, created_at, famileo_photo_id, confirmed) "
+                "SELECT id, photo_id, person_id, embedding, crop_path, bbox_x, bbox_y, bbox_w, bbox_h, "
+                f"confidence, created_at, {fam_src}, {conf_src} FROM faces"
+            ))
+            conn.execute(text("DROP TABLE faces"))
+            conn.execute(text("ALTER TABLE faces_new RENAME TO faces"))
+            for idx in (
+                "CREATE INDEX IF NOT EXISTS ix_faces_id ON faces (id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_photo_id ON faces (photo_id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_person_id ON faces (person_id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_famileo_photo_id ON faces (famileo_photo_id)",
+            ):
+                conn.execute(text(idx))
+            logger.info("Rebuilt faces table (photo_id nullable, +famileo_photo_id, +confirmed)")
+        else:
+            if "famileo_photo_id" not in faces:
+                conn.execute(text("ALTER TABLE faces ADD COLUMN famileo_photo_id INTEGER REFERENCES famileo_photos(id)"))
+            if "confirmed" not in faces:
+                conn.execute(text("ALTER TABLE faces ADD COLUMN confirmed BOOLEAN DEFAULT 0"))
+
+    # --- people: rebuild to drop NOT NULL on trip_id ---
+    people = info("people")
+    if people:
+        trip_notnull = people.get("trip_id") is not None and people["trip_id"][3] == 1
+        if trip_notnull:
+            conn.execute(text(_PEOPLE_CREATE.format(name="people_new")))
+            conn.execute(text(
+                "INSERT INTO people_new (id, trip_id, name, role, description, created_at) "
+                "SELECT id, trip_id, name, role, description, created_at FROM people"
+            ))
+            conn.execute(text("DROP TABLE people"))
+            conn.execute(text("ALTER TABLE people_new RENAME TO people"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_people_id ON people (id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_people_trip_id ON people (trip_id)"))
+            logger.info("Rebuilt people table (trip_id nullable)")
 
 
 def _run_migration():  # noqa: C901
@@ -265,6 +358,10 @@ def _run_migration():  # noqa: C901
                     conn.execute(text(sql))
                     logger.info("Added %s column to famileo_photos", col)
 
+        # Identity-globalization refonte (people/faces rebuild). Must run after
+        # famileo_photos exists (faces.famileo_photo_id references it).
+        _migrate_identity_globalization(conn)
+
         conn.commit()
 
     with SessionLocal() as db:
@@ -310,7 +407,7 @@ async def _process_single_photo(photo_id: int):
             photo.ai_description = ai_result.get("description", "")
 
             detected_faces = detect_faces(photo_path)
-            known_people = _get_known_embeddings(db, photo.trip_id)
+            known_people = _get_known_embeddings(db)
             for fd in detected_faces:
                 person_id = find_matching_person(fd["embedding"], known_people) if known_people else None
                 face = Face(
@@ -636,6 +733,52 @@ def _famileo_current_payload(db: Session) -> FamileoEditionOut:
     )
 
 
+@app.get("/api/famileo/family-note")
+def famileo_get_family_note(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return {"family_note": get_family_note(db) or ""}
+
+
+@app.put("/api/famileo/family-note")
+def famileo_set_family_note(payload: FamilyNotePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return {"family_note": set_family_note(db, payload.family_note) or ""}
+
+
+@app.get("/api/famileo/faces")
+def famileo_list_faces(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Faces detected on the current edition's photos, with their proposed/confirmed
+    identity, so the owner can confirm who is who (only confirmed faces name)."""
+    closing = famileo_svc.current_closing()
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
+    if edition is None:
+        return []
+    photo_ids = [p.id for p in db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id).all()]
+    if not photo_ids:
+        return []
+    faces = db.query(Face).filter(Face.famileo_photo_id.in_(photo_ids)).all()
+    out = []
+    for f in faces:
+        per = db.get(Person, f.person_id) if f.person_id else None
+        out.append({
+            "face_id": f.id,
+            "famileo_photo_id": f.famileo_photo_id,
+            "crop_path": f.crop_path,
+            "person_id": f.person_id,
+            "person_name": per.name if per else None,
+            "role": per.role if per else None,
+            "confirmed": bool(f.confirmed),
+        })
+    return out
+
+
+@app.post("/api/famileo/faces/{face_id}/name")
+def famileo_name_face(face_id: int, payload: NameFacePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    try:
+        person = name_face(db, face_id, payload.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Visage non trouvé")
+    return {"person_id": person.id, "name": person.name}
+
+
 @app.get("/api/famileo/editions/current", response_model=FamileoEditionOut)
 def famileo_current_edition(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     return _famileo_current_payload(db)
@@ -659,7 +802,27 @@ async def _generate_caption_for(photo_id: int, context: str | None) -> None:
             return
         src = Path(settings.famileo_web_path) / p.web_path if p.web_path else Path(settings.famileo_storage_path) / p.filename
         date_str = p.taken_at.strftime("%d/%m/%Y") if p.taken_at else None
-        caption = await generate_famileo_caption(src, date_str, p.city, context)
+
+        # Only CONFIRMED faces name a person (never an uncertain auto-match).
+        confirmed = (
+            db.query(Face)
+            .filter(Face.famileo_photo_id == p.id, Face.confirmed.is_(True), Face.person_id.isnot(None))
+            .all()
+        )
+        people, seen = [], set()
+        for f in confirmed:
+            if f.person_id in seen:
+                continue
+            seen.add(f.person_id)
+            per = db.get(Person, f.person_id)
+            if per:
+                people.append({"name": per.name, "role": per.role, "description": per.description})
+
+        caption = await generate_famileo_caption(
+            src, date_str, p.city, context,
+            people=people or None,
+            family_note=get_family_note(db),
+        )
         if caption:
             p.caption = caption
             db.commit()
@@ -2096,14 +2259,79 @@ async def download_folder_archive(
     )
 
 
-def _get_known_embeddings(db: Session, trip_id: int) -> list[dict]:
-    people = db.query(Person).filter(Person.trip_id == trip_id).all()
-    result = []
-    for person in people:
-        embeddings = [f.embedding for f in person.faces if f.embedding]
-        if embeddings:
-            result.append({"person_id": person.id, "embeddings": embeddings})
-    return result
+def _get_known_embeddings(db: Session) -> list[dict]:
+    """Global identity set for face matching (trips + gazette), app-wide — no
+    trip filter since the identity-globalization refonte. Delegates to the single
+    source of truth in the famileo service."""
+    return famileo_svc.global_known_people(db)
+
+
+def people_for_trip(db: Session, trip_id: int) -> list[Person]:
+    """People shown for a trip = union of those with a face on one of the trip's
+    photos and those whose origin trip_id is this trip (so a person created by
+    hand, with no face assigned yet, stays visible). Ordered by name."""
+    face_person_ids = {
+        pid
+        for (pid,) in db.query(Face.person_id)
+        .join(Photo, Face.photo_id == Photo.id)
+        .filter(Photo.trip_id == trip_id, Face.person_id.isnot(None))
+        .all()
+    }
+    cond = Person.trip_id == trip_id
+    if face_person_ids:
+        cond = or_(cond, Person.id.in_(face_person_ids))
+    return db.query(Person).filter(cond).order_by(Person.name).all()
+
+
+def assign_faces(db: Session, person_id: int, face_ids: list[int]) -> int:
+    """Assign faces to a person AND mark them confirmed (owner-validated). Only
+    confirmed faces name a person in a gazette caption. Returns the count."""
+    return (
+        db.query(Face)
+        .filter(Face.id.in_(face_ids))
+        .update({"person_id": person_id, "confirmed": True}, synchronize_session="fetch")
+    )
+
+
+def name_face(db: Session, face_id: int, name: str) -> Person:
+    """Confirm a gazette face as a named person in one step: find the identity by
+    name (case-insensitive) or create it, assign the face and mark it confirmed.
+    Raises KeyError if the face does not exist."""
+    face = db.get(Face, face_id)
+    if face is None:
+        raise KeyError(face_id)
+    name = (name or "").strip()
+    person = (
+        db.query(Person).filter(func.lower(Person.name) == name.lower()).first()
+        if name else None
+    )
+    if person is None:
+        person = Person(name=name)
+        db.add(person)
+        db.flush()
+    face.person_id = person.id
+    face.confirmed = True
+    db.commit()
+    db.refresh(person)
+    return person
+
+
+def get_family_note(db: Session) -> str | None:
+    """The owner's free-text « profil famille » note (singleton), or None."""
+    row = db.get(GazetteSettings, 1)
+    return row.family_note if row else None
+
+
+def set_family_note(db: Session, note: str | None) -> str | None:
+    """Create or update the singleton family note. Returns the stored value."""
+    row = db.get(GazetteSettings, 1)
+    if row is None:
+        row = GazetteSettings(id=1, family_note=note)
+        db.add(row)
+    else:
+        row.family_note = note
+    db.commit()
+    return row.family_note
 
 
 @app.get("/api/trips/{trip_id}/photos", response_model=list[PhotoOut])
@@ -2695,7 +2923,7 @@ async def delete_saved_album(album_id: int, db: Session = Depends(get_db), _: di
 
 @app.get("/api/trips/{trip_id}/people", response_model=list[PersonOut])
 async def list_people(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
-    people = db.query(Person).filter(Person.trip_id == trip_id).order_by(Person.name).all()
+    people = people_for_trip(db, trip_id)
     result = []
     for person in people:
         faces = db.query(Face).filter(Face.person_id == person.id).all()
@@ -2715,6 +2943,21 @@ async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depen
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
     person = Person(trip_id=trip_id, name=payload.name, role=payload.role, description=payload.description)
+    db.add(person)
+    db.commit()
+    db.refresh(person)
+    data = PersonOut.model_validate(person).model_dump()
+    data["face_count"] = 0
+    data["photo_count"] = 0
+    data["sample_crops"] = []
+    return data
+
+
+@app.post("/api/people", response_model=PersonOut)
+async def create_global_person(payload: PersonCreate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Create an app-wide identity not tied to a trip (used for people who appear
+    only in the gazette). trip_id stays NULL."""
+    person = Person(trip_id=None, name=payload.name, role=payload.role, description=payload.description)
     db.add(person)
     db.commit()
     db.refresh(person)
@@ -2761,7 +3004,7 @@ async def assign_faces_to_person(person_id: int, request: AssignFacesRequest, db
     person = db.query(Person).filter(Person.id == person_id).first()
     if not person:
         raise HTTPException(status_code=404, detail="Personne non trouvée")
-    updated = db.query(Face).filter(Face.id.in_(request.face_ids)).update({"person_id": person_id}, synchronize_session="fetch")
+    updated = assign_faces(db, person_id, request.face_ids)
     db.commit()
     return {"message": f"{updated} visage(s) assigné(s) à {person.name}"}
 

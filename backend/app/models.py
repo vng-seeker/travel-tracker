@@ -218,13 +218,15 @@ class Person(Base):
     __tablename__ = "people"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    trip_id: Mapped[int] = mapped_column(Integer, ForeignKey("trips.id"), index=True)
+    # Nullable since the identity-globalization refonte: a Person is an app-wide
+    # identity; trip_id is only its origin hint, no longer a membership filter.
+    trip_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("trips.id"), index=True, nullable=True)
     name: Mapped[str] = mapped_column(String(255))
     role: Mapped[str | None] = mapped_column(String(255), nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
-    trip: Mapped["Trip"] = relationship("Trip", back_populates="people")
+    trip: Mapped["Trip | None"] = relationship("Trip", back_populates="people")
     faces: Mapped[list["Face"]] = relationship("Face", back_populates="person")
 
 
@@ -257,8 +259,14 @@ class Face(Base):
     __tablename__ = "faces"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    photo_id: Mapped[int] = mapped_column(Integer, ForeignKey("photos.id", ondelete="CASCADE"), index=True)
+    # A face comes from EITHER a trip photo OR a gazette photo (exactly one set).
+    photo_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("photos.id", ondelete="CASCADE"), nullable=True, index=True)
+    famileo_photo_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("famileo_photos.id", ondelete="CASCADE"), nullable=True, index=True)
     person_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("people.id", ondelete="SET NULL"), nullable=True, index=True)
+    # True only when the owner manually assigned this face. Auto-matches set
+    # person_id but leave confirmed=False, and only confirmed faces name a person
+    # in a gazette caption.
+    confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
     embedding: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     crop_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     bbox_x: Mapped[float] = mapped_column(Float, default=0)
@@ -268,7 +276,7 @@ class Face(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
-    photo: Mapped["Photo"] = relationship("Photo", back_populates="faces")
+    photo: Mapped["Photo | None"] = relationship("Photo", back_populates="faces")
     person: Mapped["Person | None"] = relationship("Person", back_populates="faces")
 
 
@@ -312,6 +320,16 @@ class GazetteEdition(Base):
         "GazetteMoment", back_populates="edition", cascade="all, delete-orphan"
     )
     photos: Mapped[list["FamileoPhoto"]] = relationship("FamileoPhoto", back_populates="edition")
+
+
+class GazetteSettings(Base):
+    """Singleton (id=1) holding the owner's free-text « profil famille » note —
+    names, roles, pets, lasting context the face recognition can't cover —
+    injected into every gazette caption."""
+    __tablename__ = "gazette_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    family_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class GazetteMoment(Base):

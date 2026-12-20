@@ -32,6 +32,13 @@ logger = logging.getLogger(__name__)
 ALLOWED_CONTENT_TYPES = {"image/jpeg", "image/heic", "image/heif"}
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".heic", ".heif"}
 
+# Guard against decompression bombs: a tiny file can declare huge dimensions and
+# blow up memory on decode. 120 MP covers the largest phone sensors (108/48 MP)
+# with margin while rejecting the >gigapixel images a bomb uses. Pillow enforces
+# its own ceiling too (DecompressionBombError) via MAX_IMAGE_PIXELS.
+MAX_PIXELS = 120_000_000
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+
 
 # ── Cycle maths ──────────────────────────────────────────────
 
@@ -121,6 +128,11 @@ def save_famileo_image(file_bytes: bytes, original_name: str) -> dict:
     filename = f"{stem}{out_ext}"
 
     img = Image.open(io.BytesIO(file_bytes))
+    # Dimensions are known right after open(), before the pixels are decoded —
+    # reject an oversized image here rather than after allocating for it.
+    w, h = img.size
+    if w * h > MAX_PIXELS:
+        raise ValueError(f"image trop grande ({w}x{h} px, max {MAX_PIXELS})")
     img = img.convert("RGB")
     width, height = img.width, img.height
 

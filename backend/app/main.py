@@ -10,6 +10,7 @@ from datetime import timedelta
 from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Depends, status, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import func, distinct, text
 import secrets
@@ -507,10 +508,11 @@ async def famileo_ingest(
     taken = meta.get("taken_at") or famileo_svc.parse_taken_at(taken_at)
 
     try:
-        saved = famileo_svc.save_famileo_image(contents, original_name)
+        # Pillow decode/resize is blocking (and CPU-bound): keep it off the event loop.
+        saved = await run_in_threadpool(famileo_svc.save_famileo_image, contents, original_name)
     except Exception:
-        logger.exception("Famileo ingest: unreadable image %s", original_name)
-        raise HTTPException(status_code=422, detail="Image illisible")
+        logger.exception("Famileo ingest: unreadable or oversized image %s", original_name)
+        raise HTTPException(status_code=422, detail="Image illisible ou trop grande")
 
     lat, lng = meta.get("latitude"), meta.get("longitude")
     city = await reverse_geocode_city(lat, lng) if (lat and lng) else None

@@ -31,6 +31,8 @@ from .schemas import (
     AlbumSaveRequest, SavedAlbumSummary, SavedAlbumFull,
     AppSettingsOut, AppSettingsUpdate,
     FamileoIngestResponse,
+    FamileoPhotoOut, FamileoMomentOut, FamileoEditionOut,
+    FamileoPhotoPatch, FamileoMomentPatch,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
     UserCreate, UserPasswordUpdate, UserOut,
     DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
@@ -40,7 +42,7 @@ import uuid as _uuid
 from datetime import timedelta as _timedelta
 from .services.photos import validate_extension, save_photo, generate_thumbnail, generate_web_version
 from .services.exif import extract_metadata_from_bytes
-from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_album_selection, TripContext
+from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_album_selection, generate_famileo_caption, TripContext
 from .services.geocoding import reverse_geocode, reverse_geocode_city, forward_geocode, geocode_country
 from .services import famileo as famileo_svc
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
@@ -534,6 +536,200 @@ async def famileo_ingest(
     db.add(photo)
     db.commit()
     return FamileoIngestResponse(received=1, duplicates=0)
+
+
+# ── Gazette Famileo — owner review screen ────────────────
+# Everything below is owner-only (require_admin). Media is served by photo id
+# under /api/... so the existing nginx proxy reaches it (no new prefix needed).
+
+def _famileo_photo_out(p: FamileoPhoto) -> FamileoPhotoOut:
+    return FamileoPhotoOut(
+        id=p.id, taken_at=p.taken_at, city=p.city, caption=p.caption,
+        include=bool(p.include), face_count=p.face_count or 0,
+        width=p.width or 0, height=p.height or 0,
+        thumb_url=f"/api/famileo/photos/{p.id}/thumb",
+        web_url=f"/api/famileo/photos/{p.id}/web",
+    )
+
+
+def _famileo_moment_out(db: Session, m: GazetteMoment) -> FamileoMomentOut:
+    photos = (
+        db.query(FamileoPhoto)
+        .filter(FamileoPhoto.moment_id == m.id)
+        .all()
+    )
+    photos.sort(key=lambda p: (p.taken_at or p.created_at or datetime.min))
+    return FamileoMomentOut(
+        id=m.id, position=m.position, started_at=m.started_at, city=m.city,
+        context=m.context, photos=[_famileo_photo_out(p) for p in photos],
+    )
+
+
+def _famileo_current_payload(db: Session) -> FamileoEditionOut:
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        return FamileoEditionOut(
+            closing_date=None, closing_label=None, status=None, prepared=False,
+            prepared_at=None, period_start=None, period_end=None,
+            photos_in_period=0, included_count=0,
+            target_min=settings.famileo_target_min, target_max=settings.famileo_target_max,
+            moments=[],
+        )
+    start, end = famileo_svc.period_bounds(closing)
+    in_period = sum(
+        1 for p in db.query(FamileoPhoto).all()
+        if (p.taken_at or p.created_at) and start < (p.taken_at or p.created_at) <= end
+    )
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first()
+    moments_out: list[FamileoMomentOut] = []
+    included = 0
+    if edition is not None:
+        moments = (
+            db.query(GazetteMoment)
+            .filter(GazetteMoment.edition_id == edition.id)
+            .order_by(GazetteMoment.position)
+            .all()
+        )
+        moments_out = [_famileo_moment_out(db, m) for m in moments]
+        included = (
+            db.query(FamileoPhoto)
+            .filter(FamileoPhoto.edition_id == edition.id, FamileoPhoto.include.is_(True))
+            .count()
+        )
+    return FamileoEditionOut(
+        closing_date=closing,
+        closing_label=famileo_svc.closing_label(closing),
+        status=(edition.status if edition else None),
+        prepared=bool(edition and edition.prepared_at),
+        prepared_at=(edition.prepared_at if edition else None),
+        period_start=start, period_end=end,
+        photos_in_period=in_period, included_count=included,
+        target_min=settings.famileo_target_min, target_max=settings.famileo_target_max,
+        moments=moments_out,
+    )
+
+
+@app.get("/api/famileo/editions/current", response_model=FamileoEditionOut)
+def famileo_current_edition(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return _famileo_current_payload(db)
+
+
+@app.post("/api/famileo/editions/current/prepare", response_model=FamileoEditionOut)
+async def famileo_prepare_current(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        raise HTTPException(status_code=400, detail="Cycle Famileo non configuré (FAMILEO_REFERENCE_CLOSING)")
+    # Signals + face counting are CPU-heavy → off the event loop.
+    await run_in_threadpool(famileo_svc.prepare_edition, closing)
+    return _famileo_current_payload(db)
+
+
+async def _generate_caption_for(photo_id: int, context: str | None) -> None:
+    """Generate and persist a caption for one photo, in its own DB session."""
+    with SessionLocal() as db:
+        p = db.query(FamileoPhoto).filter(FamileoPhoto.id == photo_id).first()
+        if not p:
+            return
+        src = Path(settings.famileo_web_path) / p.web_path if p.web_path else Path(settings.famileo_storage_path) / p.filename
+        date_str = p.taken_at.strftime("%d/%m/%Y") if p.taken_at else None
+        caption = await generate_famileo_caption(src, date_str, p.city, context)
+        if caption:
+            p.caption = caption
+            db.commit()
+
+
+@app.post("/api/famileo/editions/current/captions", response_model=FamileoEditionOut)
+async def famileo_generate_captions(
+    force: bool = False,
+    db: Session = Depends(get_db),
+    _: dict = Depends(auth.require_admin),
+):
+    """Generate captions for the current edition's candidates. By default only
+    fills photos without one; `force=true` regenerates all of them."""
+    closing = famileo_svc.current_closing()
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
+    if edition is None:
+        raise HTTPException(status_code=404, detail="Aucune édition préparée")
+    q = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id, FamileoPhoto.is_candidate.is_(True))
+    if not force:
+        q = q.filter((FamileoPhoto.caption.is_(None)) | (FamileoPhoto.caption == ""))
+    # (photo_id, moment context) — resolve context now, generate after.
+    targets = [(p.id, (p.moment.context if p.moment else None)) for p in q.all()]
+    for pid, ctx in targets:
+        await _generate_caption_for(pid, ctx)
+    return _famileo_current_payload(db)
+
+
+def _famileo_photo_or_404(db: Session, photo_id: int) -> FamileoPhoto:
+    p = db.query(FamileoPhoto).filter(FamileoPhoto.id == photo_id).first()
+    if not p:
+        raise HTTPException(status_code=404, detail="Photo non trouvée")
+    return p
+
+
+@app.get("/api/famileo/photos/{photo_id}/thumb")
+def famileo_photo_thumb(photo_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    p = _famileo_photo_or_404(db, photo_id)
+    if not p.thumbnail_path:
+        raise HTTPException(status_code=404, detail="Vignette non trouvée")
+    return FileResponse(_safe_media_path(settings.famileo_thumbnail_path, p.thumbnail_path), headers=_MEDIA_CACHE)
+
+
+@app.get("/api/famileo/photos/{photo_id}/web")
+def famileo_photo_web(photo_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    p = _famileo_photo_or_404(db, photo_id)
+    if not p.web_path:
+        raise HTTPException(status_code=404, detail="Image non trouvée")
+    return FileResponse(_safe_media_path(settings.famileo_web_path, p.web_path), headers=_MEDIA_CACHE)
+
+
+@app.patch("/api/famileo/photos/{photo_id}", response_model=FamileoPhotoOut)
+def famileo_update_photo(
+    photo_id: int, payload: FamileoPhotoPatch,
+    db: Session = Depends(get_db), _: dict = Depends(auth.require_admin),
+):
+    p = _famileo_photo_or_404(db, photo_id)
+    if payload.taken_at is not None:
+        p.taken_at = payload.taken_at
+    if payload.caption is not None:
+        p.caption = payload.caption
+    if payload.include is not None:
+        p.include = payload.include
+    db.commit()
+    db.refresh(p)
+    return _famileo_photo_out(p)
+
+
+@app.patch("/api/famileo/moments/{moment_id}", response_model=FamileoMomentOut)
+async def famileo_update_moment(
+    moment_id: int, payload: FamileoMomentPatch,
+    db: Session = Depends(get_db), _: dict = Depends(auth.require_admin),
+):
+    m = db.query(GazetteMoment).filter(GazetteMoment.id == moment_id).first()
+    if not m:
+        raise HTTPException(status_code=404, detail="Moment non trouvé")
+    if payload.context is not None:
+        m.context = payload.context
+        db.commit()
+    if payload.regenerate:
+        ctx = m.context
+        ids = [p.id for p in db.query(FamileoPhoto).filter(FamileoPhoto.moment_id == m.id).all()]
+        for pid in ids:
+            await _generate_caption_for(pid, ctx)
+    db.refresh(m)
+    return _famileo_moment_out(db, m)
+
+
+@app.get("/api/famileo/editions/current/export")
+async def famileo_export_current(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        raise HTTPException(status_code=400, detail="Cycle Famileo non configuré")
+    result = await run_in_threadpool(famileo_svc.build_export, closing)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Rien à exporter (aucune photo « à publier »)")
+    zip_path, download_name = result
+    return FileResponse(zip_path, media_type="application/zip", filename=download_name)
 
 
 # ── Auth (owner login) ───────────────────────────────────

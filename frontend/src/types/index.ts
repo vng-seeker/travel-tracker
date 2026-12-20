@@ -190,6 +190,44 @@ export interface LlamacppStatus {
 
 export type ViewMode = "map" | "timeline" | "upload" | "people" | "album" | "folders" | "settings";
 
+// ── Gazette Famileo ─────────────────────────────────────────
+export interface FamileoPhoto {
+  id: number;
+  taken_at: string | null;
+  city: string | null;
+  caption: string | null;
+  include: boolean;
+  face_count: number;
+  width: number;
+  height: number;
+  thumb_url: string;
+  web_url: string;
+}
+
+export interface FamileoMoment {
+  id: number;
+  position: number;
+  started_at: string | null;
+  city: string | null;
+  context: string | null;
+  photos: FamileoPhoto[];
+}
+
+export interface FamileoEdition {
+  closing_date: string | null;
+  closing_label: string | null;
+  status: string | null;
+  prepared: boolean;
+  prepared_at: string | null;
+  period_start: string | null;
+  period_end: string | null;
+  photos_in_period: number;
+  included_count: number;
+  target_min: number;
+  target_max: number;
+  moments: FamileoMoment[];
+}
+
 export interface SessionInfo {
   authenticated: boolean;
   role: "admin" | "share" | null;

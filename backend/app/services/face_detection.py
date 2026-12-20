@@ -80,6 +80,27 @@ def detect_faces(image_path: str | Path) -> list[dict]:
         return []
 
 
+def count_faces(image_path: str | Path) -> int:
+    """Lightweight face count for the gazette auto-selection — runs detection but
+    saves no crop/embedding. Returns 0 if the model is unavailable or on error."""
+    app = _get_app()
+    if app is None:
+        return 0
+    try:
+        img = Image.open(image_path).convert("RGB")
+        img_bgr = np.array(img)[:, :, ::-1]
+        detected = app.get(img_bgr)
+        n = 0
+        for face in detected:
+            x1, y1, x2, y2 = face.bbox.astype(int)
+            if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                n += 1
+        return n
+    except Exception as e:
+        logger.warning("Face count failed for %s: %s", image_path, e)
+        return 0
+
+
 def embedding_from_bytes(data: bytes) -> np.ndarray:
     return np.frombuffer(data, dtype=np.float32)
 

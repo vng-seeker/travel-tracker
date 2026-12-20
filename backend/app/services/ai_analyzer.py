@@ -369,6 +369,56 @@ async def analyze_photo(
         return fallback
 
 
+async def generate_famileo_caption(
+    file_path: str | Path,
+    date_str: str | None = None,
+    city: str | None = None,
+    context: str | None = None,
+) -> str:
+    """A warm 2-3 sentence French caption for a family gazette (grandparents).
+
+    Receives only the photo, its date, the CITY (never GPS), and the owner's
+    optional free-text context. Invents nothing: descriptive when unsure. Vision
+    always goes through Anthropic (settings.claude_model = Sonnet). Returns "" on
+    any failure so the caller can fall back gracefully.
+    """
+    if not settings.anthropic_api_key:
+        return ""
+
+    lines = [
+        "Tu rédiges la légende d'une photo pour la gazette familiale papier,",
+        "lue surtout par les grands-parents.",
+    ]
+    if date_str:
+        lines.append(f"Date de la photo : {date_str}.")
+    if city:
+        lines.append(f"Lieu : {city}.")
+    if context:
+        lines.append(f"Contexte fourni par la famille : {context}")
+    lines += [
+        "",
+        "Consignes :",
+        "- 2 à 3 phrases, en français, ton chaleureux et simple.",
+        "- N'invente AUCUN fait : pas de prénoms, de lieux ni d'événements qui ne te sont pas donnés. Dans le doute, reste purement descriptif.",
+        "- Pas de guillemets, pas de préambule ni de titre : écris seulement la légende.",
+    ]
+    prompt = "\n".join(lines)
+
+    try:
+        image_data, media_type = _image_to_base64(file_path)
+        raw = await _anthropic_vision(image_data, media_type, prompt, max_tokens=300)
+        return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip().strip('"').strip()
+    except (asyncio.TimeoutError, httpx.TimeoutException):
+        logger.warning("Famileo caption timed out for %s", file_path)
+        return ""
+    except anthropic.APIError as e:
+        logger.error("Famileo caption API error: %s", e)
+        return ""
+    except Exception as e:
+        logger.error("Famileo caption unexpected error: %s", e)
+        return ""
+
+
 async def generate_day_summary(
     day_date: str,
     descriptions: list[str],

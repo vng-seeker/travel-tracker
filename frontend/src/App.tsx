@@ -18,6 +18,7 @@ import {
   UserCog,
   Download,
   FolderTree,
+  Newspaper,
 } from "lucide-react";
 import api from "./api/client";
 import TripDashboard from "./components/TripDashboard/TripDashboard";
@@ -33,6 +34,7 @@ import SettingsPanel from "./components/Settings/Settings";
 import ShareManager from "./components/Shared/ShareManager";
 import AccountsPanel from "./components/Auth/AccountsPanel";
 import DownloadsPanel from "./components/Downloads/DownloadsPanel";
+import Gazette from "./components/Gazette/Gazette";
 import type { Trip, Photo, DayInfo, TripStats, ViewMode, SessionInfo, Folder } from "./types";
 
 async function logout() {
@@ -86,6 +88,7 @@ export default function App() {
   const [showShareManager, setShowShareManager] = useState(false);
   const [showAccounts, setShowAccounts] = useState(false);
   const [showDownloads, setShowDownloads] = useState(false);
+  const [showGazette, setShowGazette] = useState(false);
   const [currentUsername, setCurrentUsername] = useState<string | null>(null);
 
   // Upload queue state (lives at App level to persist across tab switches)
@@ -394,11 +397,24 @@ export default function App() {
     }
   };
 
+  // Gazette Famileo — top-level screen, independent of any trip.
+  if (showGazette) {
+    return <Gazette onBack={() => setShowGazette(false)} />;
+  }
+
   // Dashboard view
   if (!selectedTrip) {
     return (
       <div className="relative">
         <div className="fixed top-4 right-4 z-40 flex items-center gap-2">
+          <button
+            onClick={() => setShowGazette(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
+            title="Gazette Famileo"
+          >
+            <Newspaper size={15} />
+            <span className="hidden sm:inline">Gazette</span>
+          </button>
           <button
             onClick={() => setShowAccounts(true)}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"

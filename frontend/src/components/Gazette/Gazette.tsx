@@ -1,0 +1,364 @@
+import { useState, useEffect, useCallback } from "react";
+import {
+  ArrowLeft,
+  Loader2,
+  Wand2,
+  Sparkles,
+  Download,
+  RefreshCw,
+  Users,
+  CheckSquare,
+  Square,
+} from "lucide-react";
+import api from "../../api/client";
+import type { FamileoEdition, FamileoMoment, FamileoPhoto } from "../../types";
+
+interface GazetteProps {
+  onBack: () => void;
+}
+
+function dateInputValue(iso: string | null): string {
+  if (!iso) return "";
+  return iso.slice(0, 10); // YYYY-MM-DD
+}
+
+export default function Gazette({ onBack }: GazetteProps) {
+  const [edition, setEdition] = useState<FamileoEdition | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [preparing, setPreparing] = useState(false);
+  const [captioning, setCaptioning] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const { data } = await api.get<FamileoEdition>("/api/famileo/editions/current");
+      setEdition(data);
+      setError(null);
+    } catch {
+      setError("Impossible de charger la gazette.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const prepare = async () => {
+    setPreparing(true);
+    setError(null);
+    try {
+      const { data } = await api.post<FamileoEdition>("/api/famileo/editions/current/prepare");
+      setEdition(data);
+    } catch {
+      setError("La préparation a échoué.");
+    } finally {
+      setPreparing(false);
+    }
+  };
+
+  const generateCaptions = async (force: boolean) => {
+    setCaptioning(true);
+    setError(null);
+    try {
+      const { data } = await api.post<FamileoEdition>(
+        `/api/famileo/editions/current/captions?force=${force}`
+      );
+      setEdition(data);
+    } catch {
+      setError("La génération des légendes a échoué.");
+    } finally {
+      setCaptioning(false);
+    }
+  };
+
+  const doExport = async () => {
+    setExporting(true);
+    setError(null);
+    try {
+      const resp = await api.get("/api/famileo/editions/current/export", {
+        responseType: "blob",
+      });
+      const url = window.URL.createObjectURL(resp.data as Blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gazette-${edition?.closing_date ?? "export"}.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      await load(); // status becomes "exported"
+    } catch {
+      setError("Rien à exporter, ou export impossible.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  // ── Local, optimistic photo edits ──────────────────────────
+  const patchPhoto = async (photoId: number, patch: Partial<Pick<FamileoPhoto, "caption" | "include">> & { taken_at?: string | null }) => {
+    setEdition((prev) => prev && applyPhotoPatch(prev, photoId, patch));
+    try {
+      await api.patch(`/api/famileo/photos/${photoId}`, patch);
+    } catch {
+      setError("Modification non enregistrée.");
+      load();
+    }
+  };
+
+  const [regenMoment, setRegenMoment] = useState<number | null>(null);
+  const saveMomentContext = async (momentId: number, context: string, regenerate: boolean) => {
+    if (regenerate) setRegenMoment(momentId);
+    try {
+      const { data } = await api.patch<FamileoMoment>(`/api/famileo/moments/${momentId}`, {
+        context,
+        regenerate,
+      });
+      setEdition((prev) => prev && replaceMoment(prev, data));
+    } catch {
+      setError("Contexte non enregistré.");
+    } finally {
+      setRegenMoment(null);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center text-stone-400">
+        <Loader2 className="animate-spin" />
+      </div>
+    );
+  }
+
+  const notConfigured = !edition || edition.closing_date === null;
+
+  return (
+    <div className="min-h-screen bg-stone-50 pb-24">
+      {/* Header */}
+      <header className="sticky top-0 z-20 bg-white border-b border-stone-200 px-4 py-3 flex items-center gap-3">
+        <button onClick={onBack} className="text-stone-500 hover:text-stone-800" title="Retour">
+          <ArrowLeft size={20} />
+        </button>
+        <div className="flex-1 min-w-0">
+          <h1 className="font-semibold text-stone-800 leading-tight">Gazette Famileo</h1>
+          {edition?.closing_label && (
+            <p className="text-xs text-stone-500 truncate">{edition.closing_label}</p>
+          )}
+        </div>
+        {edition?.status && (
+          <span className="text-xs px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200">
+            {edition.status}
+          </span>
+        )}
+      </header>
+
+      {error && (
+        <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+          {error}
+        </div>
+      )}
+
+      {notConfigured ? (
+        <div className="p-6 text-center text-stone-500">
+          Le cycle Famileo n'est pas configuré (FAMILEO_REFERENCE_CLOSING).
+        </div>
+      ) : (
+        <>
+          {/* Summary + actions */}
+          <div className="p-4">
+            <div className="bg-white rounded-xl border border-stone-200 p-4">
+              <p className="text-sm text-stone-600">
+                <strong>{edition!.photos_in_period}</strong> photo(s) sur la période ·{" "}
+                <strong>{edition!.included_count}</strong> à publier · objectif{" "}
+                {edition!.target_min}–{edition!.target_max}
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  onClick={prepare}
+                  disabled={preparing}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-800 text-white text-sm disabled:opacity-50"
+                >
+                  {preparing ? <Loader2 size={15} className="animate-spin" /> : <Wand2 size={15} />}
+                  {edition!.prepared ? "Reconstruire" : "Préparer la gazette"}
+                </button>
+                <button
+                  onClick={() => generateCaptions(false)}
+                  disabled={captioning || !edition!.prepared}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50"
+                >
+                  {captioning ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
+                  Générer les légendes
+                </button>
+                <button
+                  onClick={doExport}
+                  disabled={exporting || edition!.included_count === 0}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50"
+                >
+                  {exporting ? <Loader2 size={15} className="animate-spin" /> : <Download size={15} />}
+                  Exporter
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Moments */}
+          {!edition!.prepared && (
+            <p className="px-4 text-sm text-stone-500">
+              Lance « Préparer la gazette » pour obtenir une sélection automatique.
+            </p>
+          )}
+
+          <div className="px-4 space-y-5">
+            {edition!.moments.map((m) => (
+              <MomentCard
+                key={m.id}
+                moment={m}
+                regenerating={regenMoment === m.id}
+                onSaveContext={saveMomentContext}
+                onPatchPhoto={patchPhoto}
+              />
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+// ── Moment card ──────────────────────────────────────────────
+
+interface MomentCardProps {
+  moment: FamileoMoment;
+  regenerating: boolean;
+  onSaveContext: (momentId: number, context: string, regenerate: boolean) => void;
+  onPatchPhoto: (photoId: number, patch: { caption?: string; include?: boolean; taken_at?: string | null }) => void;
+}
+
+function MomentCard({ moment, regenerating, onSaveContext, onPatchPhoto }: MomentCardProps) {
+  const [context, setContext] = useState(moment.context ?? "");
+
+  return (
+    <section className="bg-white rounded-xl border border-stone-200 overflow-hidden">
+      <div className="px-4 py-3 border-b border-stone-100">
+        <p className="text-sm font-medium text-stone-700">
+          {moment.city || "Lieu inconnu"}
+          {moment.started_at && (
+            <span className="text-stone-400 font-normal"> · {dateInputValue(moment.started_at)}</span>
+          )}
+        </p>
+        <div className="mt-2 flex items-center gap-2">
+          <input
+            value={context}
+            onChange={(e) => setContext(e.target.value)}
+            onBlur={() => context !== (moment.context ?? "") && onSaveContext(moment.id, context, false)}
+            placeholder="Contexte (ex. anniversaire de mamie)"
+            className="flex-1 text-sm px-2 py-1.5 rounded-lg border border-stone-200 focus:border-stone-400 outline-none"
+          />
+          <button
+            onClick={() => onSaveContext(moment.id, context, true)}
+            disabled={regenerating}
+            title="Régénérer les légendes de ce moment"
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-stone-100 text-stone-600 text-xs disabled:opacity-50"
+          >
+            {regenerating ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+            Régénérer
+          </button>
+        </div>
+      </div>
+
+      <div className="divide-y divide-stone-100">
+        {moment.photos.map((p) => (
+          <PhotoRow key={p.id} photo={p} onPatch={onPatchPhoto} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// ── Photo row ────────────────────────────────────────────────
+
+interface PhotoRowProps {
+  photo: FamileoPhoto;
+  onPatch: (photoId: number, patch: { caption?: string; include?: boolean; taken_at?: string | null }) => void;
+}
+
+function PhotoRow({ photo, onPatch }: PhotoRowProps) {
+  const [caption, setCaption] = useState(photo.caption ?? "");
+
+  // Keep local caption in sync when a regeneration replaces it upstream.
+  useEffect(() => {
+    setCaption(photo.caption ?? "");
+  }, [photo.caption]);
+
+  return (
+    <div className="p-3 flex gap-3">
+      <img
+        src={photo.thumb_url}
+        alt=""
+        className="w-24 h-24 object-cover rounded-lg flex-shrink-0 bg-stone-100"
+        loading="lazy"
+      />
+      <div className="flex-1 min-w-0 space-y-2">
+        <div className="flex items-center gap-3 flex-wrap">
+          <input
+            type="date"
+            value={dateInputValue(photo.taken_at)}
+            onChange={(e) =>
+              onPatch(photo.id, { taken_at: e.target.value ? `${e.target.value}T12:00:00` : null })
+            }
+            className="text-xs px-2 py-1 rounded border border-stone-200"
+          />
+          {photo.face_count > 0 && (
+            <span className="flex items-center gap-1 text-xs text-stone-400">
+              <Users size={12} /> {photo.face_count}
+            </span>
+          )}
+          <button
+            onClick={() => onPatch(photo.id, { include: !photo.include })}
+            className={`ml-auto flex items-center gap-1.5 text-sm ${
+              photo.include ? "text-emerald-600" : "text-stone-400"
+            }`}
+          >
+            {photo.include ? <CheckSquare size={16} /> : <Square size={16} />}
+            À publier
+          </button>
+        </div>
+        <textarea
+          value={caption}
+          onChange={(e) => setCaption(e.target.value)}
+          onBlur={() => caption !== (photo.caption ?? "") && onPatch(photo.id, { caption })}
+          rows={3}
+          placeholder="Légende…"
+          className="w-full text-sm px-2 py-1.5 rounded-lg border border-stone-200 focus:border-stone-400 outline-none resize-y"
+        />
+      </div>
+    </div>
+  );
+}
+
+// ── Immutable update helpers ─────────────────────────────────
+
+function applyPhotoPatch(
+  ed: FamileoEdition,
+  photoId: number,
+  patch: Partial<FamileoPhoto>
+): FamileoEdition {
+  let included = ed.included_count;
+  const moments = ed.moments.map((m) => ({
+    ...m,
+    photos: m.photos.map((p) => {
+      if (p.id !== photoId) return p;
+      if (patch.include !== undefined && patch.include !== p.include) {
+        included += patch.include ? 1 : -1;
+      }
+      return { ...p, ...patch };
+    }),
+  }));
+  return { ...ed, moments, included_count: included };
+}
+
+function replaceMoment(ed: FamileoEdition, moment: FamileoMoment): FamileoEdition {
+  return { ...ed, moments: ed.moments.map((m) => (m.id === moment.id ? moment : m)) };
+}

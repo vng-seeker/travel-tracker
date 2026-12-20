@@ -390,3 +390,53 @@ class FamileoIngestResponse(BaseModel):
     the iOS Shortcut sums them across the batch for its final notification."""
     received: int
     duplicates: int
+
+
+class FamileoPhotoOut(BaseModel):
+    id: int
+    taken_at: datetime | None
+    city: str | None
+    caption: str | None
+    include: bool
+    face_count: int
+    width: int
+    height: int
+    thumb_url: str
+    web_url: str
+
+
+class FamileoMomentOut(BaseModel):
+    id: int
+    position: int
+    started_at: datetime | None
+    city: str | None
+    context: str | None
+    photos: list[FamileoPhotoOut]
+
+
+class FamileoEditionOut(BaseModel):
+    """Current gazette draft. When `prepared` is False the client should offer a
+    « Préparer la gazette » action; `photos_in_period` says how many await it."""
+    closing_date: date | None
+    closing_label: str | None
+    status: str | None
+    prepared: bool
+    prepared_at: datetime | None
+    period_start: datetime | None
+    period_end: datetime | None
+    photos_in_period: int
+    included_count: int
+    target_min: int
+    target_max: int
+    moments: list[FamileoMomentOut]
+
+
+class FamileoPhotoPatch(BaseModel):
+    taken_at: datetime | None = None
+    caption: str | None = None
+    include: bool | None = None
+
+
+class FamileoMomentPatch(BaseModel):
+    context: str | None = None
+    regenerate: bool = False  # re-generate captions for this moment's photos

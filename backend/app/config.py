@@ -45,6 +45,11 @@ class Settings(BaseSettings):
     # Auto-selection targets (see services + routes).
     famileo_target_min: int = 10
     famileo_target_max: int = 15
+    # Auto-selection thresholds (tunable without code changes).
+    famileo_blur_threshold: float = 25.0        # Laplacian variance; below = blurry
+    famileo_flatness_threshold: float = 0.33    # flat-colour fraction; above = screenshot
+    famileo_phash_distance: int = 6             # Hamming ≤ this = near-duplicate
+    famileo_moment_gap_minutes: int = 120       # time gap that starts a new moment
     # Separate storage so gazette media never mixes with trip galleries.
     famileo_storage_path: str = "./data/famileo/photos"
     famileo_thumbnail_path: str = "./data/famileo/thumbnails"

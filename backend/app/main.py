@@ -182,6 +182,11 @@ def _migrate_identity_globalization(conn):
     PRAGMA so it's idempotent. FK enforcement is OFF on this app's connections,
     so DROP/RENAME don't touch referencing tables.
     """
+    # Defensive: a destructive rebuild must never let FK enforcement rewrite or
+    # cascade references, even if a future change hardens connections with
+    # foreign_keys=ON. OFF is the current default (database.py), set it anyway.
+    conn.execute(text("PRAGMA foreign_keys=OFF"))
+
     def info(table):
         return {row[1]: row for row in conn.execute(text(f"PRAGMA table_info({table})"))}
 

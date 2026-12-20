@@ -426,7 +426,8 @@ async def generate_famileo_caption(
         "",
         "Consignes :",
         "- 2 à 3 phrases, en français, ton chaleureux et simple.",
-        "- Tu PEUX nommer les personnes présentes listées ci-dessus (et t'appuyer sur le profil de la famille) ; n'invente AUCUN autre prénom, lieu ni événement qui ne te soit pas donné. Dans le doute, reste descriptif.",
+        "- Tu PEUX nommer les personnes de la liste « Personnes présentes » ci-dessus.",
+        "- Le profil de la famille est un CONTEXTE durable (prénoms, animaux, habitudes) : sers-t'en pour comprendre la scène, mais n'affirme la présence d'une personne que si elle figure dans « Personnes présentes ». N'invente AUCUN autre prénom, lieu ni événement. Dans le doute, reste purement descriptif.",
         "- Pas de guillemets, pas de préambule ni de titre : écris seulement la légende.",
     ]
     prompt = "\n".join(lines)

@@ -33,6 +33,24 @@ def test_prompt_includes_people_and_family_note(monkeypatch):
     assert "Noctis" in captured["prompt"]
 
 
+def test_family_note_is_context_only_not_a_presence_roster(monkeypatch):
+    """L'encart famille (texte libre) ne doit pas autoriser le modèle à affirmer
+    la présence d'une personne non confirmée : le profil est un contexte, la
+    présence vient uniquement de la liste des personnes reconnues."""
+    captured = {}
+
+    async def fake_vision(image_data, media_type, prompt, max_tokens=1536, with_stop_reason=False):
+        captured["prompt"] = prompt
+        return ("ok", "end_turn")
+
+    monkeypatch.setattr(ai, "_image_to_base64", lambda p: ("x", "image/jpeg"))
+    monkeypatch.setattr(ai, "_anthropic_vision", fake_vision)
+    monkeypatch.setattr(ai.settings, "anthropic_api_key", "test")
+
+    asyncio.run(ai.generate_famileo_caption("f.jpg", family_note="Linh est notre fille."))
+    assert "n'affirme la présence" in captured["prompt"]
+
+
 def test_prompt_has_no_people_block_without_people(monkeypatch):
     captured = {}
 
@@ -45,7 +63,8 @@ def test_prompt_has_no_people_block_without_people(monkeypatch):
     monkeypatch.setattr(ai.settings, "anthropic_api_key", "test")
 
     asyncio.run(ai.generate_famileo_caption("f.jpg"))
-    assert "Personnes présentes" not in captured["prompt"]
+    # Sans personne reconnue, pas de ligne de listing (« … (reconnues) : … »).
+    assert "(reconnues)" not in captured["prompt"]
 
 
 def test_generate_caption_for_passes_confirmed_people_only(tmp_path, monkeypatch):

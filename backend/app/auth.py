@@ -27,7 +27,7 @@ from fastapi import Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .database import get_db
+from .database import get_db, SessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -162,10 +162,11 @@ def _set_cookie(response: Response, payload: dict, max_age: int) -> None:
     )
 
 
-def login_owner(response: Response, username: str | None = None) -> None:
-    payload: dict = {"admin": True}
-    if username:
-        payload["user"] = username
+def login_owner(response: Response, username: str, session_version: int) -> None:
+    """Issue an owner cookie bound to the user and their current session version.
+    require_admin re-checks both against the DB, so a password reset or a delete
+    invalidates the cookie immediately."""
+    payload: dict = {"admin": True, "user": username, "sv": session_version}
     _set_cookie(response, payload, settings.session_max_age)
 
 
@@ -269,10 +270,28 @@ def can_access_trip(db, session: dict, trip_id: int) -> bool:
 
 
 def require_admin(request: Request) -> dict:
-    """FastAPI dependency: 401 unless the owner is logged in."""
+    """FastAPI dependency: 401 unless a valid owner is logged in.
+
+    Beyond the signed-cookie check, the session is re-validated against the DB:
+    the named user must still exist and the cookie's `sv` must match the user's
+    current `session_version`. This makes deletion and password reset revoke
+    existing cookies immediately (they otherwise live until `exp`). A short-lived
+    session is opened and closed here, not held for the request's duration."""
     session = get_session(request)
     if not is_admin(session):
         raise HTTPException(status_code=401, detail="Authentification requise")
+    username = session.get("user")
+    if not username:
+        # Legacy cookie with no bound user — force a fresh login.
+        raise HTTPException(status_code=401, detail="Authentification requise")
+    from .models import User
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.username == username).first()
+        if user is None or session.get("sv") != user.session_version:
+            raise HTTPException(status_code=401, detail="Authentification requise")
+    finally:
+        db.close()
     return session
 
 

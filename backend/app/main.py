@@ -173,6 +173,13 @@ def _run_migration():  # noqa: C901
                 conn.execute(text(sql))
                 logger.info("Added %s column to trips", col)
 
+        # User new columns
+        result_users = conn.execute(text("PRAGMA table_info(users)"))
+        user_cols = [row[1] for row in result_users]
+        if "session_version" not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN session_version INTEGER DEFAULT 1"))
+            logger.info("Added session_version column to users")
+
         # Person new columns
         result_people = conn.execute(text("PRAGMA table_info(people)"))
         people_cols = [row[1] for row in result_people]
@@ -752,7 +759,7 @@ async def login(payload: LoginRequest, response: Response, db: Session = Depends
         raise HTTPException(status_code=401, detail="Identifiants incorrects")
     user.last_login_at = datetime.utcnow()
     db.commit()
-    auth.login_owner(response, username=user.username)
+    auth.login_owner(response, username=user.username, session_version=user.session_version)
     return SessionInfo(authenticated=True, role="admin", username=user.username)
 
 
@@ -812,6 +819,8 @@ async def reset_user_password(
     if not user:
         raise HTTPException(status_code=404, detail="Utilisateur non trouvé")
     user.password_hash = auth.hash_password(payload.password)
+    # Invalidate any existing cookies for this user (they carry the old `sv`).
+    user.session_version = (user.session_version or 1) + 1
     db.commit()
     db.refresh(user)
     return UserOut.model_validate(user)
@@ -2182,9 +2191,16 @@ async def list_days(trip_id: int, request: Request, db: Session = Depends(get_db
         .order_by(func.date(Photo.taken_at).asc())
         .all()
     )
+    # Day summaries are written from the WHOLE trip's photos for that day, so they
+    # may describe photos outside a folder-scoped visitor's reach. Only expose them
+    # to the owner or a whole-trip share; folder-scoped visitors get counts only.
+    can_see_summaries = fa.is_owner or fa.read_all
     days = []
     for row in rows:
-        summary = db.query(DaySummary).filter(DaySummary.trip_id == trip_id, DaySummary.day == row.day).first()
+        summary = (
+            db.query(DaySummary).filter(DaySummary.trip_id == trip_id, DaySummary.day == row.day).first()
+            if can_see_summaries else None
+        )
         days.append({
             "day": row.day,
             "photo_count": row.count,

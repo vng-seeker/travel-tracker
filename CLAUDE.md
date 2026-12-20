@@ -72,6 +72,35 @@ Frontend: `Root.tsx` chooses between the share view (`/s/<token>`, no account), 
 
 Uses public OSM Nominatim (no key). `reverse_geocode` (GPS→name), `forward_geocode` (AI location guess→GPS), `geocode_country` (trip creation → map center+zoom). Respect Nominatim usage limits; the `User-Agent` header is required.
 
+### Gazette Famileo (`services/famileo.py`, `services/famileo_select.py`)
+
+A pipeline independent of trips, for the family Famileo gazette. Tables: `FamileoToken`,
+`FamileoPhoto`, `GazetteEdition`, `GazetteMoment` (all created by `create_all`, no
+migration). An iOS Shortcut pushes recent phone photos weekly to a **write-only** ingest
+endpoint; the owner reviews a draft on mobile (Gazette screen, opened from the dashboard).
+
+- **Ingest** `POST /api/famileo/ingest` (multipart `file`/`taken_at`/`filename`): write-only,
+  never reads/lists. Two auth layers — Cloudflare Access service token at the edge
+  (`CF-Access-*`, configured in the Zero Trust dashboard, scoped to this path only) **plus** a
+  revocable app Bearer token hashed (scrypt) in `famileo_tokens`. Manage tokens with
+  `python -m app.famileo_tokens {list,create,revoke}`. Dedup on SHA-256 (returns 200
+  `{received,duplicates}`), JPEG/HEIC only, size-capped, pixel-capped (decompression-bomb
+  guard, decode via `run_in_threadpool`). GPS is stored but **never** returned nor sent to the
+  LLM — only the reverse-geocoded `city` is.
+- **Cycle**: `FAMILEO_REFERENCE_CLOSING` (a Sunday) anchors a 28-day cycle; the "current"
+  edition is derived on demand (`current_closing`/`period_bounds`). No scheduler, no
+  notifications (the owner uses Famileo's own).
+- **Auto-selection** (`famileo_select.py`, numpy/Pillow only): dHash near-duplicate removal,
+  Laplacian-variance blur drop, flatness screenshot drop, face count (InsightFace) to favour
+  people; groups into moments (time+city), 1-2 per moment, targets 10-15. `prepare_edition`
+  is idempotent and preserves already-edited captions.
+- **Captions**: `generate_famileo_caption` (Anthropic vision / `claude_model` = Sonnet), 2-3
+  warm French sentences, invents nothing. Regenerable per moment via its `context`.
+- **Owner screen**: all `/api/famileo/...` review routes are `require_admin`; media is served
+  by photo id under `/api/famileo/photos/{id}/{thumb,web}` so the existing nginx proxy reaches
+  it. Export → `/api/famileo/editions/current/export` builds a ZIP (web photos + legendes.txt).
+  Media stored separately under `data/famileo/`. Test script: `scripts/famileo_test_ingest.sh`.
+
 ### Frontend (`frontend/src/`) — React 18 + Vite + TypeScript + Tailwind + Leaflet
 
 - `App.tsx` is the hub: holds nearly all state and owns the **upload queue** and **processing-status polling**. Two-screen model — no router: no trip selected → `TripDashboard`; trip selected → tabbed views (`map`, `timeline`, `album`, `people`, `upload`, `settings`) switched by the `view` state.

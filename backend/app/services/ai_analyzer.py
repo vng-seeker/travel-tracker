@@ -113,7 +113,7 @@ def _text_from_response(response) -> str:
     return "\n".join(parts).strip()
 
 
-async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 1536) -> str:
+async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 1536, with_stop_reason: bool = False):
     client = _get_anthropic_client()
     response = await _call_anthropic_with_retry(
         lambda: client.messages.create(
@@ -129,7 +129,10 @@ async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_t
         ),
         timeout=45.0,
     )
-    return _text_from_response(response)
+    text = _text_from_response(response)
+    if with_stop_reason:
+        return text, getattr(response, "stop_reason", None)
+    return text
 
 
 async def _anthropic_text(prompt: str, max_tokens: int = 2048) -> str:
@@ -433,7 +436,14 @@ async def generate_famileo_caption(
         # Claude 5 (Sonnet 5.5) reasons internally first: the budget must cover the
         # thinking AND the caption, or the whole allowance is spent thinking and the
         # text comes back empty. 300 was too small; give it real headroom.
-        raw = await _anthropic_vision(image_data, media_type, prompt, max_tokens=1536)
+        raw, stop_reason = await _anthropic_vision(image_data, media_type, prompt, max_tokens=1536, with_stop_reason=True)
+        if stop_reason == "max_tokens":
+            # Caption got cut off — never publish a truncated legend. Retry once
+            # with a larger budget (cf. the 2026-12-20 truncation incident).
+            logger.warning("Famileo caption truncated (max_tokens) for %s, retrying larger", file_path)
+            raw2, stop2 = await _anthropic_vision(image_data, media_type, prompt, max_tokens=3072, with_stop_reason=True)
+            if stop2 != "max_tokens" or len(raw2) > len(raw):
+                raw = raw2
         return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip().strip('"').strip()
     except (asyncio.TimeoutError, httpx.TimeoutException):
         logger.warning("Famileo caption timed out for %s", file_path)

@@ -14,9 +14,9 @@ from app import main
 def test_prompt_includes_people_and_family_note(monkeypatch):
     captured = {}
 
-    async def fake_vision(image_data, media_type, prompt, max_tokens=1536):
+    async def fake_vision(image_data, media_type, prompt, max_tokens=1536, with_stop_reason=False):
         captured["prompt"] = prompt
-        return "Une belle photo."
+        return ("Une belle photo.", "end_turn")
 
     monkeypatch.setattr(ai, "_image_to_base64", lambda p: ("x", "image/jpeg"))
     monkeypatch.setattr(ai, "_anthropic_vision", fake_vision)
@@ -36,9 +36,9 @@ def test_prompt_includes_people_and_family_note(monkeypatch):
 def test_prompt_has_no_people_block_without_people(monkeypatch):
     captured = {}
 
-    async def fake_vision(image_data, media_type, prompt, max_tokens=1536):
+    async def fake_vision(image_data, media_type, prompt, max_tokens=1536, with_stop_reason=False):
         captured["prompt"] = prompt
-        return "ok"
+        return ("ok", "end_turn")
 
     monkeypatch.setattr(ai, "_image_to_base64", lambda p: ("x", "image/jpeg"))
     monkeypatch.setattr(ai, "_anthropic_vision", fake_vision)

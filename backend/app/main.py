@@ -45,6 +45,7 @@ from .services.exif import extract_metadata_from_bytes
 from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_album_selection, generate_famileo_caption, TripContext
 from .services.geocoding import reverse_geocode, reverse_geocode_city, forward_geocode, geocode_country
 from .services import famileo as famileo_svc
+from .services import famileo_publish as famileo_pub
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
 from .services.zip_import import extract_and_ingest_zip
 from .services import downloads as downloads_svc
@@ -756,6 +757,23 @@ async def famileo_export_current(db: Session = Depends(get_db), _: dict = Depend
         raise HTTPException(status_code=404, detail="Rien à exporter (aucune photo « à publier »)")
     zip_path, download_name = result
     return FileResponse(zip_path, media_type="application/zip", filename=download_name)
+
+
+@app.post("/api/famileo/editions/current/publish")
+async def famileo_publish_current(
+    limit: int | None = None, _: dict = Depends(auth.require_admin)
+):
+    """Publish the current edition's to-publish photos to Famileo. Idempotent:
+    re-calling only posts what isn't posted yet. ``limit`` caps the count (e.g.
+    1 for a cautious first run). 409 when the Famileo session can't be
+    established."""
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        raise HTTPException(status_code=400, detail="Cycle Famileo non configuré")
+    try:
+        return await run_in_threadpool(famileo_pub.publish_edition, closing, limit)
+    except famileo_pub.FamileoError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
 
 # ── Auth (owner login) ───────────────────────────────────

@@ -164,6 +164,57 @@ def upload_image(client: httpx.Client, image_path: str) -> str:
     return str(key)
 
 
+def create_post(
+    client: httpx.Client,
+    pad_id: str,
+    *,
+    text: str,
+    image_key: str,
+    published_at: str,
+) -> str:
+    """Create one Famileo post (one photo + caption + date). Returns the wall
+    post id. Raises FamileoError (with ``code`` set) on a Famileo error such as
+    quota reached (103)."""
+    fields = [
+        ("text", (None, text)),
+        ("image", (None, image_key)),
+        ("published_at", (None, published_at)),
+        ("is_private", (None, "false")),
+        ("is_mosaic_excluded", (None, "false")),
+        ("is_full_page", (None, "false")),
+    ]
+    try:
+        resp = client.post(
+            f"/api/families/{pad_id}/posts",
+            params={"return_validation_errors": "1"},
+            headers=build_headers(client),
+            files=fields,
+        )
+    except httpx.HTTPError as exc:
+        raise FamileoError(f"Famileo injoignable : {exc}") from exc
+
+    body = None
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+
+    if isinstance(body, dict) and body.get("familyPost"):
+        wall_id = body["familyPost"].get("wall_post_id")
+        if wall_id is not None:
+            return str(wall_id)
+
+    if isinstance(body, dict) and body.get("code") is not None:
+        code = body["code"]
+        message = _ERROR_MESSAGES.get(code) or f"Famileo a refusé la publication (code {code})."
+        raise FamileoError(message, code=code)
+
+    if resp.status_code >= 400:
+        raise FamileoError(f"Publication Famileo échouée ({resp.status_code}).")
+
+    raise FamileoError("Réponse Famileo inattendue (post).")
+
+
 def get_pad_id(client: httpx.Client) -> str:
     """The family's pad id. Raises FamileoError if the session is invalid or no
     pad is found."""

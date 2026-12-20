@@ -32,6 +32,9 @@ services:
       - CORS_ORIGINS=${CORS_ORIGINS:-}
       # Gazette Famileo: anchor closing date (a Sunday); cycle is every 28 days.
       - FAMILEO_REFERENCE_CLOSING=${FAMILEO_REFERENCE_CLOSING:-}
+      # Famileo publishing credentials (www.famileo.com login).
+      - FAMILEO_EMAIL=${FAMILEO_EMAIL:-}
+      - FAMILEO_PASSWORD=${FAMILEO_PASSWORD:-}
     restart: unless-stopped
 
   frontend:

@@ -101,6 +101,16 @@ endpoint; the owner reviews a draft on mobile (Gazette screen, opened from the d
   by photo id under `/api/famileo/photos/{id}/{thumb,web}` so the existing nginx proxy reaches
   it. Export → `/api/famileo/editions/current/export` builds a ZIP (web photos + legendes.txt).
   Media stored separately under `data/famileo/`. Test script: `scripts/famileo_test_ingest.sh`.
+- **Publish** (`services/famileo_publish.py`, httpx only — no browser): `POST
+  /api/famileo/editions/current/publish?limit=` (`require_admin`) posts the to-publish
+  photos to the family Famileo wall (1 post/photo: caption `text`, `published_at` = taken_at).
+  Idempotent via `FamileoPhoto.famileo_post_id` (re-running only posts what's missing);
+  per-photo failures isolated; Famileo quota (code 103) stops the run. Returns
+  `{published,skipped,failed,quota_reached}`; `FamileoError` → HTTP 409. Auth: direct
+  `/login_check` with `FAMILEO_EMAIL`/`FAMILEO_PASSWORD` (must be in `.env` **and** the
+  compose `environment:` block), falling back to a browser-exported cookie session at
+  `FAMILEO_SESSION_PATH` if reCAPTCHA blocks the login. UI: « Publier sur Famileo » +
+  « Essai (1 photo) » buttons on the Gazette screen, with confirmation.
 
 ### Frontend (`frontend/src/`) — React 18 + Vite + TypeScript + Tailwind + Leaflet
 

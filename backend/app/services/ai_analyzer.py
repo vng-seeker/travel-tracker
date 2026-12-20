@@ -101,6 +101,18 @@ async def _call_anthropic_with_retry(create_fn, timeout: float = 45.0):
             await asyncio.sleep(delay)
 
 
+def _text_from_response(response) -> str:
+    """Join the text blocks of an Anthropic response, tolerating a non-text or
+    null-text first block (an overloaded API can return an empty content block,
+    on which `.content[0].text.strip()` would crash with 'NoneType')."""
+    parts = []
+    for block in getattr(response, "content", None) or []:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(text)
+    return "\n".join(parts).strip()
+
+
 async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 500) -> str:
     client = _get_anthropic_client()
     response = await _call_anthropic_with_retry(
@@ -117,7 +129,7 @@ async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_t
         ),
         timeout=45.0,
     )
-    return response.content[0].text.strip()
+    return _text_from_response(response)
 
 
 async def _anthropic_text(prompt: str, max_tokens: int = 800) -> str:
@@ -130,7 +142,7 @@ async def _anthropic_text(prompt: str, max_tokens: int = 800) -> str:
         ),
         timeout=45.0,
     )
-    return response.content[0].text.strip()
+    return _text_from_response(response)
 
 
 # ── Ollama calls (native /api/chat with think:false) ─────

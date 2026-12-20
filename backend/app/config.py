@@ -30,7 +30,7 @@ class Settings(BaseSettings):
     web_max_width: int = 1920
     web_quality: int = 85
     face_crop_size: int = 160
-    claude_model: str = "claude-sonnet-4-20250514"
+    claude_model: str = "claude-sonnet-5-5"
     face_similarity_threshold: float = 0.4
 
     # ── Gazette Famileo ──────────────────────────────────

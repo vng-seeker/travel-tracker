@@ -42,3 +42,17 @@ def test_upload_incomplete_presign_raises(tmp_path):
     with httpx.Client(transport=httpx.MockTransport(handler), base_url=fp.FAMILEO_BASE) as c:
         with pytest.raises(fp.FamileoError):
             fp.upload_image(c, str(img))
+
+
+def test_upload_non_json_presign_raises_famileo_error(tmp_path):
+    # An expired session often returns a 200 HTML login page; .json() must not
+    # crash the run with a raw ValueError.
+    img = tmp_path / "photo.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0jpegbytes")
+
+    def handler(request):
+        return httpx.Response(200, text="<html>login</html>")
+
+    with httpx.Client(transport=httpx.MockTransport(handler), base_url=fp.FAMILEO_BASE) as c:
+        with pytest.raises(fp.FamileoError):
+            fp.upload_image(c, str(img))

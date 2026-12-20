@@ -98,12 +98,24 @@ def _load_session(client: httpx.Client) -> bool:
     return "PHPSESSID" in client.cookies
 
 
+def _has_valid_session(client: httpx.Client) -> bool:
+    """Probe the session for real: a cookie alone is not proof of auth (Symfony
+    hands out an anonymous PHPSESSID even on a refused login)."""
+    try:
+        get_pad_id(client)
+        return True
+    except FamileoError:
+        return False
+
+
 def authenticate(client: httpx.Client) -> None:
-    """Ensure ``client`` carries a Famileo session: direct login first, then a
-    fallback session file. Raises FamileoError if neither works."""
-    if _login_direct(client):
+    """Ensure ``client`` carries a *valid* Famileo session: direct login first,
+    then a fallback session file — each verified with a real API probe so an
+    anonymous/unauthenticated cookie does not shadow the fallback. Raises
+    FamileoError if neither yields a working session."""
+    if _login_direct(client) and _has_valid_session(client):
         return
-    if _load_session(client):
+    if _load_session(client) and _has_valid_session(client):
         return
     raise FamileoError(
         "Connexion à Famileo impossible : le login direct a été refusé "
@@ -141,7 +153,10 @@ def upload_image(client: httpx.Client, image_path: str) -> str:
     )
     if presign.status_code >= 400:
         raise FamileoError(f"Pré-signature Famileo refusée ({presign.status_code}).")
-    signed = presign.json()
+    try:
+        signed = presign.json()
+    except ValueError as exc:
+        raise FamileoError("Réponse de pré-signature Famileo illisible (session expirée ?).") from exc
     form = signed.get("form") if isinstance(signed, dict) else None
     action = (form or {}).get("attributes", {}).get("action")
     inputs = (form or {}).get("inputs")
@@ -162,6 +177,23 @@ def upload_image(client: httpx.Client, image_path: str) -> str:
     if not key:
         raise FamileoError("Famileo n'a pas renvoyé de clé d'image.")
     return str(key)
+
+
+def _famileo_timestamp(dt) -> str:
+    """Format a photo datetime as UTC ISO-8601 with a ``Z`` suffix, matching the
+    reference client's ``toISOString()``. A naive datetime is read as local
+    (``settings.famileo_timezone``) before converting to UTC, so a late-evening
+    photo keeps its day."""
+    from datetime import timezone
+
+    if dt.tzinfo is None:
+        try:
+            from zoneinfo import ZoneInfo
+
+            dt = dt.replace(tzinfo=ZoneInfo(settings.famileo_timezone))
+        except Exception:
+            dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _ordered_include_photos(db, edition):
@@ -234,7 +266,7 @@ def publish_edition(closing, limit: int | None = None) -> dict:
                             {"id": p.id, "error": "Rendu web introuvable."}
                         )
                         continue
-                    when = (p.taken_at or p.created_at or datetime.utcnow()).isoformat()
+                    when = _famileo_timestamp(p.taken_at or p.created_at or datetime.utcnow())
                     try:
                         key = upload_image(client, str(src))
                         wall_id = create_post(

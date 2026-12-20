@@ -108,6 +108,20 @@ def test_quota_stops_run(seeded, monkeypatch):
     assert res["failed"] == []
 
 
+def test_published_at_is_utc_z(seeded, monkeypatch):
+    seen = {}
+
+    def _post(c, pad, **kw):
+        seen.setdefault("published_at", kw["published_at"])
+        return "9"
+
+    monkeypatch.setattr(fp, "create_post", _post)
+    fp.publish_edition(CLOSING, limit=1)
+    # First photo taken_at = 2026-12-10 09:01 Europe/Paris (UTC+1) -> 08:01:00Z.
+    assert seen["published_at"].endswith("Z")
+    assert seen["published_at"] == "2026-12-10T08:01:00Z"
+
+
 def test_limit_posts_n(seeded, monkeypatch):
     calls = []
     monkeypatch.setattr(fp, "create_post",

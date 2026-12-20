@@ -38,20 +38,51 @@ def test_get_pad_id_raises_on_401():
             fp.get_pad_id(c)
 
 
+def _pad_ok():
+    return httpx.Response(200, json={"pads": [{"pad_id": "777"}]})
+
+
 def test_authenticate_direct_login_sets_session(monkeypatch):
     monkeypatch.setattr(settings, "famileo_email", "u@example.com")
     monkeypatch.setattr(settings, "famileo_password", "secret")
 
     def handler(request):
-        assert request.url.path == "/login_check"
-        return httpx.Response(
-            302,
-            headers={"set-cookie": "PHPSESSID=abc; path=/", "location": "/"},
-        )
+        if request.url.path == "/login_check":
+            return httpx.Response(302, headers={"set-cookie": "PHPSESSID=abc; path=/"})
+        if request.url.path == "/api/user/pad":
+            return _pad_ok()
+        return httpx.Response(404)
 
     with _client(handler) as c:
         fp.authenticate(c)  # must not raise
         assert "PHPSESSID" in c.cookies
+
+
+def test_authenticate_falls_back_when_login_unauthenticated(monkeypatch, tmp_path):
+    # Direct login "succeeds" at the cookie level (anonymous PHPSESSID) but the
+    # session is NOT authenticated: /api/user/pad is 401 until the fallback
+    # session cookie (fromfile) is loaded. The fallback must still be used.
+    monkeypatch.setattr(settings, "famileo_email", "u@example.com")
+    monkeypatch.setattr(settings, "famileo_password", "secret")
+    sess = tmp_path / "s.json"
+    sess.write_text(json.dumps([
+        {"name": "PHPSESSID", "value": "fromfile", "domain": "www.famileo.com", "path": "/"},
+        {"name": "XSRF-TOKEN", "value": "tok", "domain": "www.famileo.com", "path": "/"},
+    ]))
+    monkeypatch.setattr(settings, "famileo_session_path", str(sess))
+
+    def handler(request):
+        if request.url.path == "/login_check":
+            return httpx.Response(302, headers={"set-cookie": "PHPSESSID=anon; path=/"})
+        if request.url.path == "/api/user/pad":
+            if "fromfile" in request.headers.get("cookie", ""):
+                return _pad_ok()
+            return httpx.Response(401)
+        return httpx.Response(404)
+
+    with _client(handler) as c:
+        fp.authenticate(c)
+        assert c.cookies.get("PHPSESSID") == "fromfile"
 
 
 def test_authenticate_falls_back_to_session_file(monkeypatch, tmp_path):
@@ -64,7 +95,12 @@ def test_authenticate_falls_back_to_session_file(monkeypatch, tmp_path):
     ]))
     monkeypatch.setattr(settings, "famileo_session_path", str(sess))
 
-    with _client(lambda r: httpx.Response(200)) as c:
+    def handler(request):
+        if request.url.path == "/api/user/pad":
+            return _pad_ok()
+        return httpx.Response(404)
+
+    with _client(handler) as c:
         fp.authenticate(c)
         assert c.cookies.get("PHPSESSID") == "fromfile"
 
@@ -74,6 +110,6 @@ def test_authenticate_raises_when_no_session(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "famileo_password", "")
     monkeypatch.setattr(settings, "famileo_session_path", str(tmp_path / "missing.json"))
 
-    with _client(lambda r: httpx.Response(200)) as c:
+    with _client(lambda r: httpx.Response(401)) as c:
         with pytest.raises(fp.FamileoError):
             fp.authenticate(c)

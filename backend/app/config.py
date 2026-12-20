@@ -33,6 +33,24 @@ class Settings(BaseSettings):
     claude_model: str = "claude-sonnet-4-20250514"
     face_similarity_threshold: float = 0.4
 
+    # ── Gazette Famileo ──────────────────────────────────
+    # Anchor: a known Famileo closing date (a Sunday). The gazette closes every
+    # 28 days; the next closing = this date + n*28 days. Empty disables the
+    # cycle maths (the feature stays reachable but shows no current edition).
+    famileo_reference_closing: str = ""  # ISO date, e.g. 2026-12-20
+    famileo_cycle_days: int = 28
+    famileo_timezone: str = "Europe/Paris"  # closing is Sunday 23:59 local
+    # Ingest accepts only these content types; size capped like a phone JPEG.
+    famileo_max_file_size: int = 30 * 1024 * 1024  # 30 MB per photo
+    # Auto-selection targets (see services + routes).
+    famileo_target_min: int = 10
+    famileo_target_max: int = 15
+    # Separate storage so gazette media never mixes with trip galleries.
+    famileo_storage_path: str = "./data/famileo/photos"
+    famileo_thumbnail_path: str = "./data/famileo/thumbnails"
+    famileo_web_path: str = "./data/famileo/web"
+    famileo_export_path: str = "./data/famileo/exports"
+
     # ── Auth / access control ────────────────────────────
     # Single owner password (plaintext, read from env). Empty = login disabled
     # and the API stays locked (no one can authenticate).
@@ -61,3 +79,7 @@ Path(settings.face_crop_path).mkdir(parents=True, exist_ok=True)
 Path(settings.download_storage_path).mkdir(parents=True, exist_ok=True)
 Path(settings.zip_staging_path).mkdir(parents=True, exist_ok=True)
 Path(settings.upload_staging_path).mkdir(parents=True, exist_ok=True)
+Path(settings.famileo_storage_path).mkdir(parents=True, exist_ok=True)
+Path(settings.famileo_thumbnail_path).mkdir(parents=True, exist_ok=True)
+Path(settings.famileo_web_path).mkdir(parents=True, exist_ok=True)
+Path(settings.famileo_export_path).mkdir(parents=True, exist_ok=True)

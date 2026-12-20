@@ -381,3 +381,12 @@ class ShareInfo(BaseModel):
 
 class ShareUnlock(BaseModel):
     password: str | None = None
+
+
+# ── Gazette Famileo ─────────────────────────────────────────
+
+class FamileoIngestResponse(BaseModel):
+    """Write-only ingest result. Per request one file is sent, so values are 0/1;
+    the iOS Shortcut sums them across the batch for its final notification."""
+    received: int
+    duplicates: int

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from datetime import timedelta
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, status, Request, Response
+from fastapi import FastAPI, UploadFile, File, Form, Header, HTTPException, Depends, status, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
@@ -17,6 +17,7 @@ import secrets
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare, User, Upload, Folder, ShareFolder
+from .models import FamileoToken, FamileoPhoto, GazetteEdition, GazetteMoment
 from . import auth
 from .schemas import (
     TripCreate, TripUpdate, TripOut,
@@ -28,6 +29,7 @@ from .schemas import (
     AlbumGenerateRequest, AlbumOut,
     AlbumSaveRequest, SavedAlbumSummary, SavedAlbumFull,
     AppSettingsOut, AppSettingsUpdate,
+    FamileoIngestResponse,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
     UserCreate, UserPasswordUpdate, UserOut,
     DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
@@ -38,7 +40,8 @@ from datetime import timedelta as _timedelta
 from .services.photos import validate_extension, save_photo, generate_thumbnail, generate_web_version
 from .services.exif import extract_metadata_from_bytes
 from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_album_selection, TripContext
-from .services.geocoding import reverse_geocode, forward_geocode, geocode_country
+from .services.geocoding import reverse_geocode, reverse_geocode_city, forward_geocode, geocode_country
+from .services import famileo as famileo_svc
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
 from .services.zip_import import extract_and_ingest_zip
 from .services import downloads as downloads_svc
@@ -452,6 +455,83 @@ def _backfill_web_versions() -> None:
 @app.get("/api/health")
 async def health():
     return {"status": "ok"}
+
+
+# ── Gazette Famileo — write-only ingest ──────────────────
+# Reached by the weekly iOS Shortcut. Defence in depth:
+#   1. Cloudflare Access service token (CF-Access-Client-Id / -Secret),
+#      enforced at the edge — configured in the Zero Trust dashboard, not here.
+#   2. A revocable application Bearer token, hashed (scrypt) in famileo_tokens,
+#      verified below. Manage via `python -m app.famileo_tokens`.
+# The endpoint ONLY writes: it never reads back or lists photos. GPS is stored
+# but never returned nor sent to the LLM (only the resolved city is).
+
+def require_ingest_token(
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> FamileoToken:
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    tok = famileo_svc.verify_ingest_token(db, token)
+    if tok is None:
+        raise HTTPException(status_code=401, detail="Token d'ingestion invalide")
+    return tok
+
+
+@app.post("/api/famileo/ingest", response_model=FamileoIngestResponse)
+async def famileo_ingest(
+    file: UploadFile = File(...),
+    taken_at: str | None = Form(default=None),
+    filename: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    _tok: FamileoToken = Depends(require_ingest_token),
+):
+    original_name = filename or file.filename or "photo.jpg"
+    if not famileo_svc.allowed_upload(file.content_type, original_name):
+        raise HTTPException(status_code=415, detail="Type de fichier non supporté (JPEG/HEIC uniquement)")
+
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Fichier vide")
+    if len(contents) > settings.famileo_max_file_size:
+        raise HTTPException(status_code=413, detail="Fichier trop volumineux")
+
+    # Dedup on the raw bytes: a photo already received returns 200 without creating.
+    digest = famileo_svc.sha256_bytes(contents)
+    if db.query(FamileoPhoto.id).filter(FamileoPhoto.sha256 == digest).first():
+        return FamileoIngestResponse(received=0, duplicates=1)
+
+    # EXIF read from the ORIGINAL bytes (before any HEIC→JPEG conversion).
+    meta = extract_metadata_from_bytes(contents)
+    taken = meta.get("taken_at") or famileo_svc.parse_taken_at(taken_at)
+
+    try:
+        saved = famileo_svc.save_famileo_image(contents, original_name)
+    except Exception:
+        logger.exception("Famileo ingest: unreadable image %s", original_name)
+        raise HTTPException(status_code=422, detail="Image illisible")
+
+    lat, lng = meta.get("latitude"), meta.get("longitude")
+    city = await reverse_geocode_city(lat, lng) if (lat and lng) else None
+
+    photo = FamileoPhoto(
+        sha256=digest,
+        filename=saved["filename"],
+        original_name=original_name,
+        taken_at=taken,
+        latitude=lat,
+        longitude=lng,
+        city=city,
+        width=saved["width"] or meta.get("width") or 0,
+        height=saved["height"] or meta.get("height") or 0,
+        thumbnail_path=saved["thumbnail_path"],
+        web_path=saved["web_path"],
+        processing_status="pending",
+    )
+    db.add(photo)
+    db.commit()
+    return FamileoIngestResponse(received=1, duplicates=0)
 
 
 # ── Auth (owner login) ───────────────────────────────────

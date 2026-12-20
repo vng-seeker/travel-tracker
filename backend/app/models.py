@@ -263,3 +263,108 @@ class Face(Base):
 
     photo: Mapped["Photo"] = relationship("Photo", back_populates="faces")
     person: Mapped["Person | None"] = relationship("Person", back_populates="faces")
+
+
+# ── Gazette Famileo ─────────────────────────────────────────
+# Dedicated pipeline, independent from trips: an iOS Shortcut pushes recent
+# phone photos weekly to a write-only ingest endpoint; MyNautilus prepares a
+# gazette draft (auto-selection + caption + date) the owner validates on mobile.
+# A gazette "edition" closes every 28 days (Sunday 23:59 Europe/Paris), anchored
+# on settings.famileo_reference_closing.
+
+
+class FamileoToken(Base):
+    """A revocable Bearer token for the ingest endpoint. Only the scrypt hash is
+    stored; the plaintext is shown once at creation (see app.famileo_tokens CLI).
+    `prefix` holds the first chars so a token can be identified in a listing
+    without exposing it."""
+    __tablename__ = "famileo_tokens"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    label: Mapped[str] = mapped_column(String(255))
+    token_hash: Mapped[str] = mapped_column(String(255))
+    prefix: Mapped[str] = mapped_column(String(16), default="")
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class GazetteEdition(Base):
+    """One 28-day gazette period, keyed by its closing date (a Sunday). Built
+    lazily on demand (no scheduler): `draft` once auto-selection has run,
+    `validated` when the owner has reviewed, `exported` after a ZIP export."""
+    __tablename__ = "gazette_editions"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    closing_date: Mapped[date] = mapped_column(Date, unique=True, index=True)
+    status: Mapped[str] = mapped_column(String(20), default="draft")
+    prepared_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    moments: Mapped[list["GazetteMoment"]] = relationship(
+        "GazetteMoment", back_populates="edition", cascade="all, delete-orphan"
+    )
+    photos: Mapped[list["FamileoPhoto"]] = relationship("FamileoPhoto", back_populates="edition")
+
+
+class GazetteMoment(Base):
+    """A cluster of photos close in time and place within one edition. Keeps at
+    most 1-2 candidate photos. `context` is the owner's free-text note (e.g.
+    « anniversaire de mamie ») that re-seeds caption generation for its photos."""
+    __tablename__ = "gazette_moments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    edition_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("gazette_editions.id", ondelete="CASCADE"), index=True
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    city: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    context: Mapped[str | None] = mapped_column(Text, nullable=True)
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    edition: Mapped["GazetteEdition"] = relationship("GazetteEdition", back_populates="moments")
+    photos: Mapped[list["FamileoPhoto"]] = relationship("FamileoPhoto", back_populates="moment")
+
+
+class FamileoPhoto(Base):
+    """A photo ingested for the gazette pipeline, stored independently of trips.
+
+    GPS (`latitude`/`longitude`) is kept for clustering but NEVER returned by the
+    API nor sent to the LLM — only `city` is exposed. `phash`/`blur_score`/
+    `is_screenshot`/`face_count` feed auto-selection. A photo belongs to at most
+    one edition; `is_candidate` marks the auto-selected ones, `include` is the
+    owner's « à publier » toggle, `caption` the editable legend."""
+    __tablename__ = "famileo_photos"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    filename: Mapped[str] = mapped_column(String(255), unique=True)
+    original_name: Mapped[str] = mapped_column(String(255))
+    taken_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, index=True)
+    latitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    longitude: Mapped[float | None] = mapped_column(Float, nullable=True)
+    city: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    thumbnail_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    web_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    phash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    blur_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    is_screenshot: Mapped[bool] = mapped_column(Boolean, default=False)
+    face_count: Mapped[int] = mapped_column(Integer, default=0)
+    processing_status: Mapped[str] = mapped_column(String(20), default="pending")
+
+    edition_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("gazette_editions.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    moment_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("gazette_moments.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    is_candidate: Mapped[bool] = mapped_column(Boolean, default=False)
+    include: Mapped[bool] = mapped_column(Boolean, default=False)
+    caption: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    edition: Mapped["GazetteEdition | None"] = relationship("GazetteEdition", back_populates="photos")
+    moment: Mapped["GazetteMoment | None"] = relationship("GazetteMoment", back_populates="photos")

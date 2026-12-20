@@ -40,6 +40,34 @@ async def reverse_geocode(latitude: float, longitude: float) -> str | None:
         return None
 
 
+async def reverse_geocode_city(latitude: float, longitude: float) -> str | None:
+    """Single city-level place name (town/city/village/municipality), for the
+    Gazette Famileo. Deliberately coarse: the exact GPS is never exposed, only
+    this city is ever shown or sent to the LLM."""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{NOMINATIM_BASE}/reverse",
+                params={
+                    "lat": latitude,
+                    "lon": longitude,
+                    "format": "json",
+                    "zoom": 10,  # ~city level
+                    "accept-language": "fr",
+                },
+                headers=HEADERS,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            address = response.json().get("address", {})
+            for key in ("city", "town", "village", "municipality", "county"):
+                if address.get(key):
+                    return address[key]
+    except Exception as e:
+        logger.warning("City reverse geocoding failed for (%s, %s): %s", latitude, longitude, e)
+    return None
+
+
 async def forward_geocode(place_name: str, country: str = "") -> tuple[float | None, float | None]:
     query = f"{place_name}, {country}" if country else place_name
     try:

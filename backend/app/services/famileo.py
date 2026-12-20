@@ -120,11 +120,34 @@ def allowed_upload(content_type: str | None, filename: str) -> bool:
     return ext in ALLOWED_EXTENSIONS and (not ct or ct in ALLOWED_CONTENT_TYPES)
 
 
+# HEIF/HEIC "ftyp" brands (the HEIC container is just HEIF with an image brand).
+_HEIF_BRANDS = {
+    b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis",
+    b"hevm", b"hevs", b"mif1", b"msf1", b"heif",
+}
+
+
+def sniff_image(data: bytes) -> str | None:
+    """Identify the real image type from its magic bytes, independent of the
+    filename or declared content-type (both unreliable when the sender is an
+    iOS Shortcut — a photo's 'Name' can lack an extension). Returns 'jpeg',
+    'heic' or None."""
+    if len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpeg"
+    if data[4:8] == b"ftyp" and data[8:12] in _HEIF_BRANDS:
+        return "heic"
+    return None
+
+
 def save_famileo_image(file_bytes: bytes, original_name: str) -> dict:
     """Persist a gazette photo under the famileo dirs: original (HEIC→JPEG),
     a thumbnail and a web rendition. Returns filenames + decoded dimensions."""
     ext = Path(original_name).suffix.lower()
-    out_ext = ".jpg" if ext in (".heic", ".heif") else ext
+    # HEIC is re-encoded to JPEG; any unknown/missing extension (an iOS photo
+    # 'Name' without a suffix) also falls back to .jpg so the stored file is served.
+    out_ext = ext if ext in (".jpg", ".jpeg") else ".jpg"
     stem = uuid.uuid4().hex
     filename = f"{stem}{out_ext}"
 

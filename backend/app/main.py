@@ -498,14 +498,21 @@ async def famileo_ingest(
     _tok: FamileoToken = Depends(require_ingest_token),
 ):
     original_name = filename or file.filename or "photo.jpg"
-    if not famileo_svc.allowed_upload(file.content_type, original_name):
-        raise HTTPException(status_code=415, detail="Type de fichier non supporté (JPEG/HEIC uniquement)")
 
     contents = await file.read()
     if not contents:
         raise HTTPException(status_code=400, detail="Fichier vide")
     if len(contents) > settings.famileo_max_file_size:
         raise HTTPException(status_code=413, detail="Fichier trop volumineux")
+
+    # Validate on the real magic bytes, not the filename/content-type: an iOS
+    # Shortcut can send a photo whose 'Name' has no (or an odd) extension even
+    # though the bytes are a genuine JPEG. Fall back to the declared type only
+    # if the bytes are unrecognisable.
+    if famileo_svc.sniff_image(contents) is None and not famileo_svc.allowed_upload(
+        file.content_type, original_name
+    ):
+        raise HTTPException(status_code=415, detail="Type de fichier non supporté (JPEG/HEIC uniquement)")
 
     # Dedup on the raw bytes: a photo already received returns 200 without creating.
     digest = famileo_svc.sha256_bytes(contents)

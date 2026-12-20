@@ -113,7 +113,7 @@ def _text_from_response(response) -> str:
     return "\n".join(parts).strip()
 
 
-async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 500) -> str:
+async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_tokens: int = 1536) -> str:
     client = _get_anthropic_client()
     response = await _call_anthropic_with_retry(
         lambda: client.messages.create(
@@ -132,7 +132,7 @@ async def _anthropic_vision(image_data: str, media_type: str, prompt: str, max_t
     return _text_from_response(response)
 
 
-async def _anthropic_text(prompt: str, max_tokens: int = 800) -> str:
+async def _anthropic_text(prompt: str, max_tokens: int = 2048) -> str:
     client = _get_anthropic_client()
     response = await _call_anthropic_with_retry(
         lambda: client.messages.create(
@@ -418,7 +418,10 @@ async def generate_famileo_caption(
 
     try:
         image_data, media_type = _image_to_base64(file_path)
-        raw = await _anthropic_vision(image_data, media_type, prompt, max_tokens=300)
+        # Claude 5 (Sonnet 5.5) reasons internally first: the budget must cover the
+        # thinking AND the caption, or the whole allowance is spent thinking and the
+        # text comes back empty. 300 was too small; give it real headroom.
+        raw = await _anthropic_vision(image_data, media_type, prompt, max_tokens=1536)
         return re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip().strip('"').strip()
     except (asyncio.TimeoutError, httpx.TimeoutException):
         logger.warning("Famileo caption timed out for %s", file_path)
@@ -461,7 +464,7 @@ async def generate_day_summary(
     prompt = _build_summary_prompt(day_date, numbered, ctx, places=places)
 
     try:
-        raw = await _generate_text(prompt, max_tokens=800)
+        raw = await _generate_text(prompt, max_tokens=2048)
         return _extract_json(raw)
 
     except (asyncio.TimeoutError, httpx.TimeoutException):
@@ -517,7 +520,7 @@ async def generate_album_selection(
     prompt = _build_album_prompt(count, ctx, photos_text, per_day_target, instructions)
 
     try:
-        raw = await _generate_text(prompt, max_tokens=1000)
+        raw = await _generate_text(prompt, max_tokens=2048)
         result = _extract_json(raw)
         valid_ids = {p["id"] for p in photos_info}
         result["selected_ids"] = [i for i in result.get("selected_ids", []) if i in valid_ids]

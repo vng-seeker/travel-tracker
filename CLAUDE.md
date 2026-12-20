@@ -92,7 +92,8 @@ endpoint; the owner reviews a draft on mobile (Gazette screen, opened from the d
   notifications (the owner uses Famileo's own).
 - **Auto-selection** (`famileo_select.py`, numpy/Pillow only): dHash near-duplicate removal,
   Laplacian-variance blur drop, flatness screenshot drop, face count (InsightFace) to favour
-  people; groups into moments (time+city), 1-2 per moment, targets 10-15. `prepare_edition`
+  people; groups into moments (time+city), 1-2 per moment, targets up to 28 (the gazette size,
+`famileo_target_min`/`max`). `prepare_edition`
   is idempotent and preserves already-edited captions.
 - **Captions**: `generate_famileo_caption` (Anthropic vision / `claude_model` = Sonnet), 2-3
   warm French sentences, invents nothing. Regenerable per moment via its `context`.

@@ -43,8 +43,8 @@ class Settings(BaseSettings):
     # Ingest accepts only these content types; size capped like a phone JPEG.
     famileo_max_file_size: int = 30 * 1024 * 1024  # 30 MB per photo
     # Auto-selection targets (see services + routes).
-    famileo_target_min: int = 10
-    famileo_target_max: int = 15
+    famileo_target_min: int = 24   # pad toward this; Famileo gazette holds 28
+    famileo_target_max: int = 28   # never propose more than the gazette can hold
     # Auto-selection thresholds (tunable without code changes).
     famileo_blur_threshold: float = 25.0        # Laplacian variance; below = blurry
     famileo_flatness_threshold: float = 0.33    # flat-colour fraction; above = screenshot

@@ -106,11 +106,19 @@ endpoint; the owner reviews a draft on mobile (Gazette screen, opened from the d
   photos to the family Famileo wall (1 post/photo: caption `text`, `published_at` = taken_at).
   Idempotent via `FamileoPhoto.famileo_post_id` (re-running only posts what's missing);
   per-photo failures isolated; Famileo quota (code 103) stops the run. Returns
-  `{published,skipped,failed,quota_reached}`; `FamileoError` → HTTP 409. Auth: direct
-  `/login_check` with `FAMILEO_EMAIL`/`FAMILEO_PASSWORD` (must be in `.env` **and** the
-  compose `environment:` block), falling back to a browser-exported cookie session at
-  `FAMILEO_SESSION_PATH` if reCAPTCHA blocks the login. UI: « Publier sur Famileo » +
-  « Essai (1 photo) » buttons on the Gazette screen, with confirmation.
+  `{published,skipped,failed,quota_reached}`; `FamileoError` → HTTP 409. UI: « Publier sur Famileo »
+  + « Essai (1 photo) » buttons on the Gazette screen, with confirmation.
+  - **Auth (important):** the direct `/login_check` is **reCAPTCHA-gated in practice** (httpx
+    login fails), so the working path is the **fallback cookie session** at
+    `FAMILEO_SESSION_PATH` (`data/famileo/famileo_session.json`, in the `photo_data` volume).
+    Regenerate it with **`scripts/famileo_refresh_session.sh`** (real browser login via
+    Playwright headless; the captured session with `REMEMBERME` lasts ~1 an). `authenticate()`
+    tries the direct login first, then falls back — each verified by a real `get_pad_id` probe.
+    `FAMILEO_EMAIL`/`FAMILEO_PASSWORD` live in `.env` **and** the compose `environment:`.
+  - **Which family:** the account belongs to several pads, so `get_pad_id` picks by
+    `FAMILEO_FAMILY_CODE` (preferred) or `FAMILEO_PAD_ID` and **raises** if the configured one
+    is absent (never posts to the wrong family). Compose default = `rwefpr` (pad 713004,
+    « Michelle et Jean-Pierre Vervaeke »).
 
 ### Frontend (`frontend/src/`) — React 18 + Vite + TypeScript + Tailwind + Leaflet
 

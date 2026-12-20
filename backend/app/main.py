@@ -18,7 +18,7 @@ import secrets
 from .config import settings
 from .database import Base, engine, get_db, SessionLocal
 from .models import Trip, Photo, DaySummary, Person, Face, SavedAlbum, TripShare, User, Upload, Folder, ShareFolder
-from .models import FamileoToken, FamileoPhoto, GazetteEdition, GazetteMoment
+from .models import FamileoToken, FamileoPhoto, GazetteEdition, GazetteMoment, GazetteSettings
 from . import auth
 from .schemas import (
     TripCreate, TripUpdate, TripOut,
@@ -32,7 +32,7 @@ from .schemas import (
     AppSettingsOut, AppSettingsUpdate,
     FamileoIngestResponse,
     FamileoPhotoOut, FamileoMomentOut, FamileoEditionOut,
-    FamileoPhotoPatch, FamileoMomentPatch,
+    FamileoPhotoPatch, FamileoMomentPatch, FamilyNotePayload,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
     UserCreate, UserPasswordUpdate, UserOut,
     DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
@@ -726,6 +726,16 @@ def _famileo_current_payload(db: Session) -> FamileoEditionOut:
         target_min=settings.famileo_target_min, target_max=settings.famileo_target_max,
         moments=moments_out,
     )
+
+
+@app.get("/api/famileo/family-note")
+def famileo_get_family_note(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return {"family_note": get_family_note(db) or ""}
+
+
+@app.put("/api/famileo/family-note")
+def famileo_set_family_note(payload: FamilyNotePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    return {"family_note": set_family_note(db, payload.family_note) or ""}
 
 
 @app.get("/api/famileo/editions/current", response_model=FamileoEditionOut)
@@ -2220,6 +2230,24 @@ def assign_faces(db: Session, person_id: int, face_ids: list[int]) -> int:
         .filter(Face.id.in_(face_ids))
         .update({"person_id": person_id, "confirmed": True}, synchronize_session="fetch")
     )
+
+
+def get_family_note(db: Session) -> str | None:
+    """The owner's free-text « profil famille » note (singleton), or None."""
+    row = db.get(GazetteSettings, 1)
+    return row.family_note if row else None
+
+
+def set_family_note(db: Session, note: str | None) -> str | None:
+    """Create or update the singleton family note. Returns the stored value."""
+    row = db.get(GazetteSettings, 1)
+    if row is None:
+        row = GazetteSettings(id=1, family_note=note)
+        db.add(row)
+    else:
+        row.family_note = note
+    db.commit()
+    return row.family_note
 
 
 @app.get("/api/trips/{trip_id}/photos", response_model=list[PhotoOut])

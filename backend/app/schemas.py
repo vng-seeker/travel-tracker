@@ -440,3 +440,7 @@ class FamileoPhotoPatch(BaseModel):
 class FamileoMomentPatch(BaseModel):
     context: str | None = None
     regenerate: bool = False  # re-generate captions for this moment's photos
+
+
+class FamilyNotePayload(BaseModel):
+    family_note: str | None = None

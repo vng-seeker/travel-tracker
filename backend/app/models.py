@@ -322,6 +322,16 @@ class GazetteEdition(Base):
     photos: Mapped[list["FamileoPhoto"]] = relationship("FamileoPhoto", back_populates="edition")
 
 
+class GazetteSettings(Base):
+    """Singleton (id=1) holding the owner's free-text « profil famille » note —
+    names, roles, pets, lasting context the face recognition can't cover —
+    injected into every gazette caption."""
+    __tablename__ = "gazette_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    family_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class GazetteMoment(Base):
     """A cluster of photos close in time and place within one edition. Keeps at
     most 1-2 candidate photos. `context` is the owner's free-text note (e.g.

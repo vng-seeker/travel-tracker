@@ -402,7 +402,7 @@ async def _process_single_photo(photo_id: int):
             photo.ai_description = ai_result.get("description", "")
 
             detected_faces = detect_faces(photo_path)
-            known_people = _get_known_embeddings(db, photo.trip_id)
+            known_people = _get_known_embeddings(db)
             for fd in detected_faces:
                 person_id = find_matching_person(fd["embedding"], known_people) if known_people else None
                 face = Face(
@@ -2188,14 +2188,11 @@ async def download_folder_archive(
     )
 
 
-def _get_known_embeddings(db: Session, trip_id: int) -> list[dict]:
-    people = db.query(Person).filter(Person.trip_id == trip_id).all()
-    result = []
-    for person in people:
-        embeddings = [f.embedding for f in person.faces if f.embedding]
-        if embeddings:
-            result.append({"person_id": person.id, "embeddings": embeddings})
-    return result
+def _get_known_embeddings(db: Session) -> list[dict]:
+    """Global identity set for face matching (trips + gazette), app-wide — no
+    trip filter since the identity-globalization refonte. Delegates to the single
+    source of truth in the famileo service."""
+    return famileo_svc.global_known_people(db)
 
 
 @app.get("/api/trips/{trip_id}/photos", response_model=list[PhotoOut])

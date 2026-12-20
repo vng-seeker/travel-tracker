@@ -112,6 +112,58 @@ def authenticate(client: httpx.Client) -> None:
     )
 
 
+_PRESIGN_TYPE = "post.image"
+
+
+def _mime_for(path: str) -> str:
+    low = path.lower()
+    if low.endswith(".png"):
+        return "image/png"
+    if low.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+def upload_image(client: httpx.Client, image_path: str) -> str:
+    """Presign + upload one image to Famileo storage. Returns the image key to
+    attach to a post. Raises FamileoError on a malformed presign or failed upload."""
+    import os
+
+    filename = os.path.basename(image_path)
+    mime = _mime_for(image_path)
+    with open(image_path, "rb") as fh:
+        data = fh.read()
+
+    presign = client.post(
+        "/api/v1/presigned_urls",
+        headers={**build_headers(client), "Content-Type": "application/json"},
+        json={"type": _PRESIGN_TYPE},
+    )
+    if presign.status_code >= 400:
+        raise FamileoError(f"Pré-signature Famileo refusée ({presign.status_code}).")
+    signed = presign.json()
+    form = signed.get("form") if isinstance(signed, dict) else None
+    action = (form or {}).get("attributes", {}).get("action")
+    inputs = (form or {}).get("inputs")
+    if not action or not isinstance(inputs, dict):
+        raise FamileoError("Réponse de pré-signature Famileo incomplète.")
+
+    fields = {**inputs, "Content-Type": mime, "X-Amz-Meta-Filename": filename}
+    upload = client.post(
+        action,
+        data=fields,
+        files={"file": (filename, data, mime)},
+        timeout=120.0,
+    )
+    if upload.status_code >= 400:
+        raise FamileoError(f"Upload de l'image vers Famileo échoué ({upload.status_code}).")
+
+    key = inputs.get("key")
+    if not key:
+        raise FamileoError("Famileo n'a pas renvoyé de clé d'image.")
+    return str(key)
+
+
 def get_pad_id(client: httpx.Client) -> str:
     """The family's pad id. Raises FamileoError if the session is invalid or no
     pad is found."""

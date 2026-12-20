@@ -1,0 +1,135 @@
+"""Autonomous publishing of the curated gazette to the family Famileo wall.
+
+No browser: a plain httpx client authenticates (direct ``/login_check`` or a
+user-provided session file as fallback) then, per photo, does a presigned S3
+upload and a create-post call. The API flow mirrors the open-source
+``O-Plums/famileo-helper`` reference; only the login is reCAPTCHA-gated.
+
+All user-facing messages are French (project convention). Credentials come
+from settings (``.env``) and are never logged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from urllib.parse import unquote
+
+import httpx
+
+from ..config import settings
+
+logger = logging.getLogger(__name__)
+
+FAMILEO_BASE = settings.famileo_base_url
+
+# Famileo error-code → French message (from the reference implementation).
+_ERROR_MESSAGES = {
+    103: "Quota Famileo atteint pour cette gazette (28 photos). Retire des photos sur Famileo ou attends le prochain envoi.",
+    104: "Date de publication refusée par Famileo.",
+    5110: "Quota « pleine page » Famileo atteint.",
+}
+
+
+class FamileoError(Exception):
+    """A Famileo API/auth failure. ``code`` is Famileo's numeric code when known."""
+
+    def __init__(self, message: str, code: int | None = None):
+        super().__init__(message)
+        self.code = code
+
+
+def build_headers(client: httpx.Client) -> dict[str, str]:
+    """The headers every authenticated Famileo API call needs.
+
+    ``X-XSRF-TOKEN`` is the url-decoded value of the ``XSRF-TOKEN`` cookie.
+    """
+    headers = {
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    xsrf = client.cookies.get("XSRF-TOKEN")
+    if xsrf:
+        headers["X-XSRF-TOKEN"] = unquote(xsrf)
+    return headers
+
+
+def _login_direct(client: httpx.Client) -> bool:
+    """Try the credentialed login. True iff a session cookie was obtained."""
+    if not settings.famileo_email or not settings.famileo_password:
+        return False
+    try:
+        # No need to follow the redirect: the session cookie is set on the
+        # 302 response itself, and we only care whether we got one.
+        client.post(
+            "/login_check",
+            data={
+                "_username": settings.famileo_email,
+                "_password": settings.famileo_password,
+            },
+            follow_redirects=False,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Famileo direct login failed: %s", exc)
+        return False
+    return "PHPSESSID" in client.cookies
+
+
+def _load_session(client: httpx.Client) -> bool:
+    """Load a fallback session file (list of cookie dicts). True iff it yielded
+    a usable session cookie."""
+    path = settings.famileo_session_path
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cookies = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cookies, list):
+        return False
+    for ck in cookies:
+        try:
+            client.cookies.set(
+                ck["name"], ck["value"],
+                domain=ck.get("domain", "www.famileo.com"),
+                path=ck.get("path", "/"),
+            )
+        except (KeyError, TypeError):
+            continue
+    return "PHPSESSID" in client.cookies
+
+
+def authenticate(client: httpx.Client) -> None:
+    """Ensure ``client`` carries a Famileo session: direct login first, then a
+    fallback session file. Raises FamileoError if neither works."""
+    if _login_direct(client):
+        return
+    if _load_session(client):
+        return
+    raise FamileoError(
+        "Connexion à Famileo impossible : le login direct a été refusé "
+        "(reCAPTCHA ?) et aucune session de secours n'est disponible. "
+        "Fournis une session Famileo pour publier."
+    )
+
+
+def get_pad_id(client: httpx.Client) -> str:
+    """The family's pad id. Raises FamileoError if the session is invalid or no
+    pad is found."""
+    try:
+        resp = client.get(
+            "/api/user/pad",
+            params={"include_subscription_when_no_manager": "true"},
+            headers=build_headers(client),
+        )
+    except httpx.HTTPError as exc:
+        raise FamileoError(f"Famileo injoignable : {exc}") from exc
+    if resp.status_code in (401, 403) or resp.is_redirect:
+        raise FamileoError("Session Famileo expirée ou invalide.")
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise FamileoError("Réponse Famileo inattendue (pad).") from exc
+    pads = payload.get("pads") if isinstance(payload, dict) else payload
+    if not pads:
+        raise FamileoError("Aucun pad Famileo trouvé pour cette session.")
+    return str(pads[0]["pad_id"])

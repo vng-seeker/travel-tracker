@@ -1,0 +1,79 @@
+import json
+
+import httpx
+import pytest
+
+from app.config import settings
+from app.services import famileo_publish as fp
+
+
+def _client(handler):
+    return httpx.Client(
+        transport=httpx.MockTransport(handler),
+        base_url=fp.FAMILEO_BASE,
+    )
+
+
+def test_build_headers_decodes_xsrf():
+    with _client(lambda r: httpx.Response(200)) as c:
+        c.cookies.set("XSRF-TOKEN", "a%2Bb", domain="www.famileo.com")
+        headers = fp.build_headers(c)
+        assert headers["X-XSRF-TOKEN"] == "a+b"
+        assert headers["Accept"] == "application/json"
+        assert headers["X-Requested-With"] == "XMLHttpRequest"
+
+
+def test_get_pad_id_parses():
+    def handler(request):
+        assert request.url.path == "/api/user/pad"
+        return httpx.Response(200, json={"pads": [{"pad_id": "777", "pad_name": "Famille"}]})
+
+    with _client(handler) as c:
+        assert fp.get_pad_id(c) == "777"
+
+
+def test_get_pad_id_raises_on_401():
+    with _client(lambda r: httpx.Response(401, json={"detail": "nope"})) as c:
+        with pytest.raises(fp.FamileoError):
+            fp.get_pad_id(c)
+
+
+def test_authenticate_direct_login_sets_session(monkeypatch):
+    monkeypatch.setattr(settings, "famileo_email", "u@example.com")
+    monkeypatch.setattr(settings, "famileo_password", "secret")
+
+    def handler(request):
+        assert request.url.path == "/login_check"
+        return httpx.Response(
+            302,
+            headers={"set-cookie": "PHPSESSID=abc; path=/", "location": "/"},
+        )
+
+    with _client(handler) as c:
+        fp.authenticate(c)  # must not raise
+        assert "PHPSESSID" in c.cookies
+
+
+def test_authenticate_falls_back_to_session_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "famileo_email", "")
+    monkeypatch.setattr(settings, "famileo_password", "")
+    sess = tmp_path / "s.json"
+    sess.write_text(json.dumps([
+        {"name": "PHPSESSID", "value": "fromfile", "domain": "www.famileo.com", "path": "/"},
+        {"name": "XSRF-TOKEN", "value": "tok", "domain": "www.famileo.com", "path": "/"},
+    ]))
+    monkeypatch.setattr(settings, "famileo_session_path", str(sess))
+
+    with _client(lambda r: httpx.Response(200)) as c:
+        fp.authenticate(c)
+        assert c.cookies.get("PHPSESSID") == "fromfile"
+
+
+def test_authenticate_raises_when_no_session(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "famileo_email", "")
+    monkeypatch.setattr(settings, "famileo_password", "")
+    monkeypatch.setattr(settings, "famileo_session_path", str(tmp_path / "missing.json"))
+
+    with _client(lambda r: httpx.Response(200)) as c:
+        with pytest.raises(fp.FamileoError):
+            fp.authenticate(c)

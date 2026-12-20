@@ -55,6 +55,14 @@ class Settings(BaseSettings):
     famileo_thumbnail_path: str = "./data/famileo/thumbnails"
     famileo_web_path: str = "./data/famileo/web"
     famileo_export_path: str = "./data/famileo/exports"
+    # Autonomous publishing to the family Famileo wall.
+    famileo_base_url: str = "https://www.famileo.com"
+    famileo_email: str = ""
+    famileo_password: str = ""
+    # Fallback session (Playwright/browser-exported cookies) when direct login
+    # is refused by reCAPTCHA. A JSON list of {name,value,domain,path}.
+    famileo_session_path: str = "./data/famileo/famileo_session.json"
+    famileo_post_delay_seconds: float = 1.5  # pacing between posts
 
     # ── Auth / access control ────────────────────────────
     # Single owner password (plaintext, read from env). Empty = login disabled

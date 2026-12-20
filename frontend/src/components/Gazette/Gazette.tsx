@@ -5,6 +5,7 @@ import {
   Wand2,
   Sparkles,
   Download,
+  Send,
   RefreshCw,
   Users,
   CheckSquare,
@@ -28,6 +29,8 @@ export default function Gazette({ onBack }: GazetteProps) {
   const [preparing, setPreparing] = useState(false);
   const [captioning, setCaptioning] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [publishMsg, setPublishMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -94,6 +97,33 @@ export default function Gazette({ onBack }: GazetteProps) {
       setError("Rien à exporter, ou export impossible.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const doPublish = async (limit?: number) => {
+    const n = edition?.included_count ?? 0;
+    const label = limit ? `un essai à ${limit} photo` : `${n} photo(s)`;
+    if (!window.confirm(`Publier ${label} sur Famileo ?`)) return;
+    setPublishing(true);
+    setError(null);
+    setPublishMsg(null);
+    try {
+      const { data } = await api.post<{
+        published: number;
+        skipped: number;
+        failed: { id: number; error: string }[];
+        quota_reached: boolean;
+      }>(`/api/famileo/editions/current/publish${limit ? `?limit=${limit}` : ""}`);
+      const parts = [`${data.published} publiée(s)`];
+      if (data.skipped) parts.push(`${data.skipped} déjà publiée(s)`);
+      if (data.failed.length) parts.push(`${data.failed.length} en échec`);
+      if (data.quota_reached) parts.push("quota Famileo atteint");
+      setPublishMsg(parts.join(" · "));
+      await load();
+    } catch (e: any) {
+      setError(e?.response?.data?.detail ?? "Publication sur Famileo impossible.");
+    } finally {
+      setPublishing(false);
     }
   };
 
@@ -199,7 +229,27 @@ export default function Gazette({ onBack }: GazetteProps) {
                   {exporting ? <Loader2 size={15} className="animate-spin" /> : <Download size={15} />}
                   Exporter
                 </button>
+                <button
+                  onClick={() => doPublish()}
+                  disabled={publishing || edition!.included_count === 0}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm disabled:opacity-50"
+                >
+                  {publishing ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
+                  Publier sur Famileo
+                </button>
+                <button
+                  onClick={() => doPublish(1)}
+                  disabled={publishing || edition!.included_count === 0}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-emerald-300 text-emerald-700 text-sm disabled:opacity-50"
+                >
+                  Essai (1 photo)
+                </button>
               </div>
+              {publishMsg && (
+                <p className="mt-3 text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                  {publishMsg}
+                </p>
+              )}
             </div>
           </div>
 

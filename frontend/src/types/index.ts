@@ -202,6 +202,7 @@ export interface FamileoPhoto {
   height: number;
   thumb_url: string;
   web_url: string;
+  famileo_post_id?: string | null;
 }
 
 export interface FamileoMoment {

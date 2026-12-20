@@ -164,6 +164,105 @@ def upload_image(client: httpx.Client, image_path: str) -> str:
     return str(key)
 
 
+def _ordered_include_photos(db, edition):
+    """Include-photos of an edition, in the same order as the ZIP export:
+    moment position, then chronological within a moment."""
+    from ..models import FamileoPhoto, GazetteMoment
+
+    moments = (
+        db.query(GazetteMoment)
+        .filter(GazetteMoment.edition_id == edition.id)
+        .order_by(GazetteMoment.position)
+        .all()
+    )
+    from datetime import datetime as _dt
+
+    ordered = []
+    for m in moments:
+        photos = (
+            db.query(FamileoPhoto)
+            .filter(FamileoPhoto.moment_id == m.id, FamileoPhoto.include.is_(True))
+            .all()
+        )
+        photos.sort(key=lambda p: (p.taken_at or p.created_at or _dt.min))
+        ordered.extend(photos)
+    return ordered
+
+
+def publish_edition(closing, limit: int | None = None) -> dict:
+    """Publish the edition's to-publish photos to Famileo, idempotently.
+
+    Returns ``{published, skipped, failed:[{id,error}], quota_reached}``. Photos
+    already carrying a ``famileo_post_id`` are skipped; a per-photo failure is
+    isolated; a quota error (code 103) stops the run. Auth failures raise
+    FamileoError. Synchronous — call via run_in_threadpool."""
+    import time
+    from datetime import datetime
+    from pathlib import Path
+
+    from ..database import SessionLocal
+    from ..models import GazetteEdition
+
+    result = {"published": 0, "skipped": 0, "failed": [], "quota_reached": False}
+    web_dir = Path(settings.famileo_web_path)
+
+    with SessionLocal() as db:
+        edition = (
+            db.query(GazetteEdition)
+            .filter(GazetteEdition.closing_date == closing)
+            .first()
+        )
+        if edition is None:
+            raise FamileoError("Aucune édition de gazette pour cette clôture.")
+
+        ordered = _ordered_include_photos(db, edition)
+        todo = [p for p in ordered if not p.famileo_post_id]
+        result["skipped"] = len(ordered) - len(todo)
+        if limit is not None:
+            todo = todo[:limit]
+
+        if todo:
+            with httpx.Client(
+                base_url=FAMILEO_BASE, timeout=120.0, follow_redirects=True
+            ) as client:
+                authenticate(client)
+                pad_id = get_pad_id(client)
+                for i, p in enumerate(todo):
+                    src = web_dir / p.web_path if p.web_path else None
+                    if not src or not src.is_file():
+                        result["failed"].append(
+                            {"id": p.id, "error": "Rendu web introuvable."}
+                        )
+                        continue
+                    when = (p.taken_at or p.created_at or datetime.utcnow()).isoformat()
+                    try:
+                        key = upload_image(client, str(src))
+                        wall_id = create_post(
+                            client, pad_id,
+                            text=(p.caption or ""),
+                            image_key=key,
+                            published_at=when,
+                        )
+                    except FamileoError as exc:
+                        if exc.code == 103:
+                            result["quota_reached"] = True
+                            break
+                        result["failed"].append({"id": p.id, "error": str(exc)})
+                        continue
+                    p.famileo_post_id = str(wall_id)
+                    p.famileo_published_at = datetime.utcnow()
+                    db.commit()
+                    result["published"] += 1
+                    if i < len(todo) - 1 and settings.famileo_post_delay_seconds:
+                        time.sleep(settings.famileo_post_delay_seconds)
+
+        if ordered and all(p.famileo_post_id for p in ordered):
+            edition.status = "published"
+            db.commit()
+
+    return result
+
+
 def create_post(
     client: httpx.Client,
     pad_id: str,

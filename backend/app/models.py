@@ -371,6 +371,10 @@ class FamileoPhoto(Base):
     is_candidate: Mapped[bool] = mapped_column(Boolean, default=False)
     include: Mapped[bool] = mapped_column(Boolean, default=False)
     caption: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Set once this photo has been published to Famileo (idempotency guard):
+    # the Famileo wall post id and when we posted it. NULL = not yet published.
+    famileo_post_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    famileo_published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
 
     edition: Mapped["GazetteEdition | None"] = relationship("GazetteEdition", back_populates="photos")

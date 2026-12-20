@@ -252,6 +252,18 @@ def _run_migration():  # noqa: C901
                 conn.execute(text(sql))
                 logger.info("Added %s column to trips", col)
 
+        # FamileoPhoto: per-photo Famileo publish tracking (idempotency)
+        result_fam = conn.execute(text("PRAGMA table_info(famileo_photos)"))
+        fam_cols = [row[1] for row in result_fam]
+        if fam_cols:
+            for col, sql in [
+                ("famileo_post_id", "ALTER TABLE famileo_photos ADD COLUMN famileo_post_id VARCHAR(64)"),
+                ("famileo_published_at", "ALTER TABLE famileo_photos ADD COLUMN famileo_published_at DATETIME"),
+            ]:
+                if col not in fam_cols:
+                    conn.execute(text(sql))
+                    logger.info("Added %s column to famileo_photos", col)
+
         conn.commit()
 
     with SessionLocal() as db:

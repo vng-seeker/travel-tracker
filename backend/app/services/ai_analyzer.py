@@ -386,13 +386,16 @@ async def generate_famileo_caption(
     date_str: str | None = None,
     city: str | None = None,
     context: str | None = None,
+    people: list[dict] | None = None,
+    family_note: str | None = None,
 ) -> str:
     """A warm 2-3 sentence French caption for a family gazette (grandparents).
 
-    Receives only the photo, its date, the CITY (never GPS), and the owner's
-    optional free-text context. Invents nothing: descriptive when unsure. Vision
-    always goes through Anthropic (settings.claude_model = Sonnet). Returns "" on
-    any failure so the caller can fall back gracefully.
+    Receives the photo, its date, the CITY (never GPS), the owner's optional
+    free-text context, the CONFIRMED people present (``[{name, role,
+    description}]``) and a lasting family note. Invents nothing: names only the
+    people it is given; descriptive otherwise. Vision always goes through
+    Anthropic (settings.claude_model = Sonnet). Returns "" on any failure.
     """
     if not settings.anthropic_api_key:
         return ""
@@ -407,11 +410,20 @@ async def generate_famileo_caption(
         lines.append(f"Lieu : {city}.")
     if context:
         lines.append(f"Contexte fourni par la famille : {context}")
+    if family_note:
+        lines.append(f"Profil de la famille (contexte durable) : {family_note}")
+    if people:
+        who = ", ".join(
+            p["name"] + (f" ({p['role']})" if p.get("role") else "")
+            for p in people if p.get("name")
+        )
+        if who:
+            lines.append(f"Personnes présentes sur la photo (reconnues) : {who}.")
     lines += [
         "",
         "Consignes :",
         "- 2 à 3 phrases, en français, ton chaleureux et simple.",
-        "- N'invente AUCUN fait : pas de prénoms, de lieux ni d'événements qui ne te sont pas donnés. Dans le doute, reste purement descriptif.",
+        "- Tu PEUX nommer les personnes présentes listées ci-dessus (et t'appuyer sur le profil de la famille) ; n'invente AUCUN autre prénom, lieu ni événement qui ne te soit pas donné. Dans le doute, reste descriptif.",
         "- Pas de guillemets, pas de préambule ni de titre : écris seulement la légende.",
     ]
     prompt = "\n".join(lines)

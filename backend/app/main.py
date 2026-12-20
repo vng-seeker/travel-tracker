@@ -761,7 +761,27 @@ async def _generate_caption_for(photo_id: int, context: str | None) -> None:
             return
         src = Path(settings.famileo_web_path) / p.web_path if p.web_path else Path(settings.famileo_storage_path) / p.filename
         date_str = p.taken_at.strftime("%d/%m/%Y") if p.taken_at else None
-        caption = await generate_famileo_caption(src, date_str, p.city, context)
+
+        # Only CONFIRMED faces name a person (never an uncertain auto-match).
+        confirmed = (
+            db.query(Face)
+            .filter(Face.famileo_photo_id == p.id, Face.confirmed.is_(True), Face.person_id.isnot(None))
+            .all()
+        )
+        people, seen = [], set()
+        for f in confirmed:
+            if f.person_id in seen:
+                continue
+            seen.add(f.person_id)
+            per = db.get(Person, f.person_id)
+            if per:
+                people.append({"name": per.name, "role": per.role, "description": per.description})
+
+        caption = await generate_famileo_caption(
+            src, date_str, p.city, context,
+            people=people or None,
+            family_note=get_family_note(db),
+        )
         if caption:
             p.caption = caption
             db.commit()

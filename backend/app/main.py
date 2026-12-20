@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
-from sqlalchemy import func, distinct, text
+from sqlalchemy import func, distinct, text, or_
 import secrets
 
 from .config import settings
@@ -2195,6 +2195,33 @@ def _get_known_embeddings(db: Session) -> list[dict]:
     return famileo_svc.global_known_people(db)
 
 
+def people_for_trip(db: Session, trip_id: int) -> list[Person]:
+    """People shown for a trip = union of those with a face on one of the trip's
+    photos and those whose origin trip_id is this trip (so a person created by
+    hand, with no face assigned yet, stays visible). Ordered by name."""
+    face_person_ids = {
+        pid
+        for (pid,) in db.query(Face.person_id)
+        .join(Photo, Face.photo_id == Photo.id)
+        .filter(Photo.trip_id == trip_id, Face.person_id.isnot(None))
+        .all()
+    }
+    cond = Person.trip_id == trip_id
+    if face_person_ids:
+        cond = or_(cond, Person.id.in_(face_person_ids))
+    return db.query(Person).filter(cond).order_by(Person.name).all()
+
+
+def assign_faces(db: Session, person_id: int, face_ids: list[int]) -> int:
+    """Assign faces to a person AND mark them confirmed (owner-validated). Only
+    confirmed faces name a person in a gazette caption. Returns the count."""
+    return (
+        db.query(Face)
+        .filter(Face.id.in_(face_ids))
+        .update({"person_id": person_id, "confirmed": True}, synchronize_session="fetch")
+    )
+
+
 @app.get("/api/trips/{trip_id}/photos", response_model=list[PhotoOut])
 async def list_photos(
     trip_id: int,
@@ -2784,7 +2811,7 @@ async def delete_saved_album(album_id: int, db: Session = Depends(get_db), _: di
 
 @app.get("/api/trips/{trip_id}/people", response_model=list[PersonOut])
 async def list_people(trip_id: int, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
-    people = db.query(Person).filter(Person.trip_id == trip_id).order_by(Person.name).all()
+    people = people_for_trip(db, trip_id)
     result = []
     for person in people:
         faces = db.query(Face).filter(Face.person_id == person.id).all()
@@ -2804,6 +2831,21 @@ async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depen
     if not trip:
         raise HTTPException(status_code=404, detail="Voyage non trouvé")
     person = Person(trip_id=trip_id, name=payload.name, role=payload.role, description=payload.description)
+    db.add(person)
+    db.commit()
+    db.refresh(person)
+    data = PersonOut.model_validate(person).model_dump()
+    data["face_count"] = 0
+    data["photo_count"] = 0
+    data["sample_crops"] = []
+    return data
+
+
+@app.post("/api/people", response_model=PersonOut)
+async def create_global_person(payload: PersonCreate, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Create an app-wide identity not tied to a trip (used for people who appear
+    only in the gazette). trip_id stays NULL."""
+    person = Person(trip_id=None, name=payload.name, role=payload.role, description=payload.description)
     db.add(person)
     db.commit()
     db.refresh(person)
@@ -2850,7 +2892,7 @@ async def assign_faces_to_person(person_id: int, request: AssignFacesRequest, db
     person = db.query(Person).filter(Person.id == person_id).first()
     if not person:
         raise HTTPException(status_code=404, detail="Personne non trouvée")
-    updated = db.query(Face).filter(Face.id.in_(request.face_ids)).update({"person_id": person_id}, synchronize_session="fetch")
+    updated = assign_faces(db, person_id, request.face_ids)
     db.commit()
     return {"message": f"{updated} visage(s) assigné(s) à {person.name}"}
 

@@ -1,3 +1,4 @@
+import secrets
 from datetime import datetime, date
 from sqlalchemy import (
     Integer, String, Float, DateTime, Date, Text, LargeBinary, Boolean,
@@ -16,10 +17,12 @@ class User(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     password_hash: Mapped[str] = mapped_column(String(255))
-    # Bumped on every password reset so previously issued session cookies (which
-    # carry this value as `sv`) stop validating in require_admin. Deleting a user
-    # invalidates their cookies too (the DB lookup then fails).
-    session_version: Mapped[int] = mapped_column(Integer, default=1)
+    # Carried in the session cookie as `sv` and re-checked in require_admin.
+    # Starts RANDOM (not 1) so that deleting a user and later recreating one with
+    # the same username does not resurrect the old cookie — the new user gets a
+    # fresh unpredictable value. Bumped (+1) on every password reset to drop
+    # previously issued cookies.
+    session_version: Mapped[int] = mapped_column(Integer, default=lambda: secrets.randbits(32))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 

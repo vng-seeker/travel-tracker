@@ -144,6 +144,94 @@ async def serve_face_crop(filename: str, _: dict = Depends(auth.require_admin)):
     return FileResponse(_safe_media_path(settings.face_crop_path, filename), headers=_MEDIA_CACHE)
 
 
+_FACES_CREATE = """CREATE TABLE {name} (
+    id INTEGER NOT NULL PRIMARY KEY,
+    photo_id INTEGER,
+    famileo_photo_id INTEGER,
+    person_id INTEGER,
+    confirmed BOOLEAN DEFAULT 0,
+    embedding BLOB,
+    crop_path VARCHAR(500),
+    bbox_x FLOAT,
+    bbox_y FLOAT,
+    bbox_w FLOAT,
+    bbox_h FLOAT,
+    confidence FLOAT,
+    created_at DATETIME,
+    FOREIGN KEY(photo_id) REFERENCES photos(id) ON DELETE CASCADE,
+    FOREIGN KEY(famileo_photo_id) REFERENCES famileo_photos(id) ON DELETE CASCADE,
+    FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE SET NULL
+)"""
+
+_PEOPLE_CREATE = """CREATE TABLE {name} (
+    id INTEGER NOT NULL PRIMARY KEY,
+    trip_id INTEGER,
+    name VARCHAR(255),
+    role VARCHAR(255),
+    description TEXT,
+    created_at DATETIME,
+    FOREIGN KEY(trip_id) REFERENCES trips(id)
+)"""
+
+
+def _migrate_identity_globalization(conn):
+    """Identity-globalization refonte: make ``people.trip_id`` and
+    ``faces.photo_id`` nullable, and add ``faces.famileo_photo_id`` +
+    ``faces.confirmed``. SQLite enforces NOT NULL, so relaxing it needs a table
+    rebuild (CREATE new + copy + DROP + RENAME + recreate indexes). Guarded by
+    PRAGMA so it's idempotent. FK enforcement is OFF on this app's connections,
+    so DROP/RENAME don't touch referencing tables.
+    """
+    def info(table):
+        return {row[1]: row for row in conn.execute(text(f"PRAGMA table_info({table})"))}
+
+    # --- faces: rebuild to drop NOT NULL on photo_id, add new columns ---
+    faces = info("faces")
+    if faces:
+        photo_notnull = faces.get("photo_id") is not None and faces["photo_id"][3] == 1
+        if photo_notnull:
+            fam_src = "famileo_photo_id" if "famileo_photo_id" in faces else "NULL"
+            conf_src = "confirmed" if "confirmed" in faces else "0"
+            conn.execute(text(_FACES_CREATE.format(name="faces_new")))
+            conn.execute(text(
+                "INSERT INTO faces_new (id, photo_id, person_id, embedding, crop_path, "
+                "bbox_x, bbox_y, bbox_w, bbox_h, confidence, created_at, famileo_photo_id, confirmed) "
+                "SELECT id, photo_id, person_id, embedding, crop_path, bbox_x, bbox_y, bbox_w, bbox_h, "
+                f"confidence, created_at, {fam_src}, {conf_src} FROM faces"
+            ))
+            conn.execute(text("DROP TABLE faces"))
+            conn.execute(text("ALTER TABLE faces_new RENAME TO faces"))
+            for idx in (
+                "CREATE INDEX IF NOT EXISTS ix_faces_id ON faces (id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_photo_id ON faces (photo_id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_person_id ON faces (person_id)",
+                "CREATE INDEX IF NOT EXISTS ix_faces_famileo_photo_id ON faces (famileo_photo_id)",
+            ):
+                conn.execute(text(idx))
+            logger.info("Rebuilt faces table (photo_id nullable, +famileo_photo_id, +confirmed)")
+        else:
+            if "famileo_photo_id" not in faces:
+                conn.execute(text("ALTER TABLE faces ADD COLUMN famileo_photo_id INTEGER REFERENCES famileo_photos(id)"))
+            if "confirmed" not in faces:
+                conn.execute(text("ALTER TABLE faces ADD COLUMN confirmed BOOLEAN DEFAULT 0"))
+
+    # --- people: rebuild to drop NOT NULL on trip_id ---
+    people = info("people")
+    if people:
+        trip_notnull = people.get("trip_id") is not None and people["trip_id"][3] == 1
+        if trip_notnull:
+            conn.execute(text(_PEOPLE_CREATE.format(name="people_new")))
+            conn.execute(text(
+                "INSERT INTO people_new (id, trip_id, name, role, description, created_at) "
+                "SELECT id, trip_id, name, role, description, created_at FROM people"
+            ))
+            conn.execute(text("DROP TABLE people"))
+            conn.execute(text("ALTER TABLE people_new RENAME TO people"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_people_id ON people (id)"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_people_trip_id ON people (trip_id)"))
+            logger.info("Rebuilt people table (trip_id nullable)")
+
+
 def _run_migration():  # noqa: C901
     """Add trip_id columns to existing tables and migrate orphaned data."""
     with engine.connect() as conn:
@@ -264,6 +352,10 @@ def _run_migration():  # noqa: C901
                 if col not in fam_cols:
                     conn.execute(text(sql))
                     logger.info("Added %s column to famileo_photos", col)
+
+        # Identity-globalization refonte (people/faces rebuild). Must run after
+        # famileo_photos exists (faces.famileo_photo_id references it).
+        _migrate_identity_globalization(conn)
 
         conn.commit()
 

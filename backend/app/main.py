@@ -32,7 +32,7 @@ from .schemas import (
     AppSettingsOut, AppSettingsUpdate,
     FamileoIngestResponse,
     FamileoPhotoOut, FamileoMomentOut, FamileoEditionOut,
-    FamileoPhotoPatch, FamileoMomentPatch, FamilyNotePayload,
+    FamileoPhotoPatch, FamileoMomentPatch, FamilyNotePayload, NameFacePayload,
     LoginRequest, SessionInfo, ShareCreate, ShareOut, ShareInfo, ShareUnlock,
     UserCreate, UserPasswordUpdate, UserOut,
     DownloadFormatStatus, TripDownloadsOut, PrepareDownloadRequest,
@@ -736,6 +736,42 @@ def famileo_get_family_note(db: Session = Depends(get_db), _: dict = Depends(aut
 @app.put("/api/famileo/family-note")
 def famileo_set_family_note(payload: FamilyNotePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     return {"family_note": set_family_note(db, payload.family_note) or ""}
+
+
+@app.get("/api/famileo/faces")
+def famileo_list_faces(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Faces detected on the current edition's photos, with their proposed/confirmed
+    identity, so the owner can confirm who is who (only confirmed faces name)."""
+    closing = famileo_svc.current_closing()
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
+    if edition is None:
+        return []
+    photo_ids = [p.id for p in db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id).all()]
+    if not photo_ids:
+        return []
+    faces = db.query(Face).filter(Face.famileo_photo_id.in_(photo_ids)).all()
+    out = []
+    for f in faces:
+        per = db.get(Person, f.person_id) if f.person_id else None
+        out.append({
+            "face_id": f.id,
+            "famileo_photo_id": f.famileo_photo_id,
+            "crop_path": f.crop_path,
+            "person_id": f.person_id,
+            "person_name": per.name if per else None,
+            "role": per.role if per else None,
+            "confirmed": bool(f.confirmed),
+        })
+    return out
+
+
+@app.post("/api/famileo/faces/{face_id}/name")
+def famileo_name_face(face_id: int, payload: NameFacePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    try:
+        person = name_face(db, face_id, payload.name)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Visage non trouvé")
+    return {"person_id": person.id, "name": person.name}
 
 
 @app.get("/api/famileo/editions/current", response_model=FamileoEditionOut)
@@ -2250,6 +2286,29 @@ def assign_faces(db: Session, person_id: int, face_ids: list[int]) -> int:
         .filter(Face.id.in_(face_ids))
         .update({"person_id": person_id, "confirmed": True}, synchronize_session="fetch")
     )
+
+
+def name_face(db: Session, face_id: int, name: str) -> Person:
+    """Confirm a gazette face as a named person in one step: find the identity by
+    name (case-insensitive) or create it, assign the face and mark it confirmed.
+    Raises KeyError if the face does not exist."""
+    face = db.get(Face, face_id)
+    if face is None:
+        raise KeyError(face_id)
+    name = (name or "").strip()
+    person = (
+        db.query(Person).filter(func.lower(Person.name) == name.lower()).first()
+        if name else None
+    )
+    if person is None:
+        person = Person(name=name)
+        db.add(person)
+        db.flush()
+    face.person_id = person.id
+    face.confirmed = True
+    db.commit()
+    db.refresh(person)
+    return person
 
 
 def get_family_note(db: Session) -> str | None:

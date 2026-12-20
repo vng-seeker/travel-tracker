@@ -444,3 +444,7 @@ class FamileoMomentPatch(BaseModel):
 
 class FamilyNotePayload(BaseModel):
     family_note: str | None = None
+
+
+class NameFacePayload(BaseModel):
+    name: str

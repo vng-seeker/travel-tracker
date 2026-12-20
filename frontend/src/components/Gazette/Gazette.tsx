@@ -8,11 +8,13 @@ import {
   Send,
   RefreshCw,
   Users,
+  UserCheck,
   CheckSquare,
   Square,
+  Check,
 } from "lucide-react";
 import api from "../../api/client";
-import type { FamileoEdition, FamileoMoment, FamileoPhoto } from "../../types";
+import type { FamileoEdition, FamileoMoment, FamileoPhoto, GazetteFace } from "../../types";
 
 interface GazetteProps {
   onBack: () => void;
@@ -33,6 +35,9 @@ export default function Gazette({ onBack }: GazetteProps) {
   const [publishMsg, setPublishMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [familyNote, setFamilyNote] = useState("");
+  const [faces, setFaces] = useState<GazetteFace[]>([]);
+
   const load = useCallback(async () => {
     try {
       const { data } = await api.get<FamileoEdition>("/api/famileo/editions/current");
@@ -45,9 +50,48 @@ export default function Gazette({ onBack }: GazetteProps) {
     }
   }, []);
 
+  const loadNote = useCallback(async () => {
+    try {
+      const { data } = await api.get<{ family_note: string }>("/api/famileo/family-note");
+      setFamilyNote(data.family_note ?? "");
+    } catch {
+      /* non bloquant */
+    }
+  }, []);
+
+  const loadFaces = useCallback(async () => {
+    try {
+      const { data } = await api.get<GazetteFace[]>("/api/famileo/faces");
+      setFaces(data);
+    } catch {
+      /* non bloquant */
+    }
+  }, []);
+
   useEffect(() => {
     load();
-  }, [load]);
+    loadNote();
+    loadFaces();
+  }, [load, loadNote, loadFaces]);
+
+  const saveNote = async (note: string) => {
+    try {
+      await api.put("/api/famileo/family-note", { family_note: note });
+    } catch {
+      setError("Encart famille non enregistré.");
+    }
+  };
+
+  const nameFace = async (faceId: number, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    try {
+      await api.post(`/api/famileo/faces/${faceId}/name`, { name: trimmed });
+      await loadFaces();
+    } catch {
+      setError("Impossible d'enregistrer cette personne.");
+    }
+  };
 
   const prepare = async () => {
     setPreparing(true);
@@ -55,6 +99,7 @@ export default function Gazette({ onBack }: GazetteProps) {
     try {
       const { data } = await api.post<FamileoEdition>("/api/famileo/editions/current/prepare");
       setEdition(data);
+      loadFaces();
     } catch {
       setError("La préparation a échoué.");
     } finally {
@@ -253,6 +298,12 @@ export default function Gazette({ onBack }: GazetteProps) {
             </div>
           </div>
 
+          {/* Encart famille + visages */}
+          <div className="px-4 pb-1 space-y-4">
+            <FamilyNoteCard note={familyNote} onChange={setFamilyNote} onSave={saveNote} />
+            <FacesPanel faces={faces} onName={nameFace} onRefresh={loadFaces} />
+          </div>
+
           {/* Moments */}
           {!edition!.prepared && (
             <p className="px-4 text-sm text-stone-500">
@@ -383,6 +434,125 @@ function PhotoRow({ photo, onPatch }: PhotoRowProps) {
           placeholder="Légende…"
           className="w-full text-sm px-2 py-1.5 rounded-lg border border-stone-200 focus:border-stone-400 outline-none resize-y"
         />
+      </div>
+    </div>
+  );
+}
+
+// ── Family note card ─────────────────────────────────────────
+
+interface FamilyNoteCardProps {
+  note: string;
+  onChange: (v: string) => void;
+  onSave: (v: string) => void;
+}
+
+function FamilyNoteCard({ note, onChange, onSave }: FamilyNoteCardProps) {
+  return (
+    <section className="bg-white rounded-xl border border-stone-200 p-4">
+      <p className="text-sm font-medium text-stone-700">Profil de la famille</p>
+      <p className="text-xs text-stone-400 mt-0.5">
+        Contexte durable réutilisé à chaque gazette (prénoms, animaux, habitudes…). L'IA s'appuie
+        dessus pour les légendes.
+      </p>
+      <textarea
+        value={note}
+        onChange={(e) => onChange(e.target.value)}
+        onBlur={() => onSave(note)}
+        rows={3}
+        placeholder="Ex. Linh est notre fille, mariée à Marc. Les chats s'appellent Noctis et Luna."
+        className="mt-2 w-full text-sm px-2 py-1.5 rounded-lg border border-stone-200 focus:border-stone-400 outline-none resize-y"
+      />
+    </section>
+  );
+}
+
+// ── Faces panel (confirm who is who) ─────────────────────────
+
+interface FacesPanelProps {
+  faces: GazetteFace[];
+  onName: (faceId: number, name: string) => void;
+  onRefresh: () => void;
+}
+
+function FacesPanel({ faces, onName, onRefresh }: FacesPanelProps) {
+  if (faces.length === 0) return null;
+  const confirmed = faces.filter((f) => f.confirmed);
+  const toConfirm = faces.filter((f) => !f.confirmed);
+
+  return (
+    <section className="bg-white rounded-xl border border-stone-200 p-4">
+      <div className="flex items-center gap-2">
+        <UserCheck size={16} className="text-stone-500" />
+        <p className="text-sm font-medium text-stone-700 flex-1">
+          Personnes sur ces photos
+          <span className="text-stone-400 font-normal"> · {toConfirm.length} à confirmer</span>
+        </p>
+        <button onClick={onRefresh} title="Rafraîchir" className="text-stone-400 hover:text-stone-600">
+          <RefreshCw size={14} />
+        </button>
+      </div>
+      <p className="text-xs text-stone-400 mt-0.5">
+        Seules les personnes <strong>confirmées</strong> sont nommées dans les légendes.
+      </p>
+
+      {toConfirm.length > 0 && (
+        <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-3">
+          {toConfirm.map((f) => (
+            <FaceConfirmCard key={f.face_id} face={f} onName={onName} />
+          ))}
+        </div>
+      )}
+
+      {confirmed.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {confirmed.map((f) => (
+            <span
+              key={f.face_id}
+              className="flex items-center gap-1 text-xs px-2 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700"
+            >
+              <Check size={11} /> {f.person_name}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function FaceConfirmCard({ face, onName }: { face: GazetteFace; onName: (id: number, name: string) => void }) {
+  const [name, setName] = useState(face.person_name ?? "");
+
+  return (
+    <div className="flex flex-col items-center gap-1.5 text-center">
+      {face.crop_path ? (
+        <img
+          src={`/face_crops/${face.crop_path}`}
+          alt=""
+          className="w-16 h-16 object-cover rounded-lg bg-stone-100"
+          loading="lazy"
+        />
+      ) : (
+        <div className="w-16 h-16 rounded-lg bg-stone-100 flex items-center justify-center text-stone-300">
+          <Users size={20} />
+        </div>
+      )}
+      <div className="flex w-full items-center gap-1">
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && onName(face.face_id, name)}
+          placeholder={face.person_name ? `${face.person_name} ?` : "Prénom…"}
+          className="flex-1 min-w-0 text-xs px-1.5 py-1 rounded border border-stone-200 focus:border-stone-400 outline-none"
+        />
+        <button
+          onClick={() => onName(face.face_id, name)}
+          disabled={!name.trim()}
+          title="Confirmer"
+          className="flex-shrink-0 p-1 rounded bg-emerald-600 text-white disabled:opacity-40"
+        >
+          <Check size={13} />
+        </button>
       </div>
     </div>
   );

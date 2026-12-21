@@ -47,6 +47,7 @@ export default function Gazette({ onBack }: GazetteProps) {
   const [faces, setFaces] = useState<GazetteFace[]>([]);
   const [pdfBusy, setPdfBusy] = useState<string | null>(null);
   const [archives, setArchives] = useState<GazetteEditionSummary[]>([]);
+  const [openClosing, setOpenClosing] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -251,6 +252,18 @@ export default function Gazette({ onBack }: GazetteProps) {
     );
   }
 
+  if (openClosing) {
+    return (
+      <ArchiveEditor
+        closing={openClosing}
+        onClose={() => {
+          setOpenClosing(null);
+          loadArchives();
+        }}
+      />
+    );
+  }
+
   const notConfigured = !edition || edition.closing_date === null;
 
   return (
@@ -380,7 +393,228 @@ export default function Gazette({ onBack }: GazetteProps) {
             archives={archives.filter((a) => a.closing_date !== edition!.closing_date)}
             pdfBusy={pdfBusy}
             onPdf={doPdf}
+            onOpen={setOpenClosing}
           />
+        </>
+      )}
+    </div>
+  );
+}
+
+// ── Archive editor (ouvrir une édition passée) ───────────────
+// Nommer les personnes puis régénérer les légendes d'une gazette archivée.
+// Réutilise FacesPanel + MomentCard ; les PATCH photo/moment et le nommage de
+// visage sont déjà indépendants de l'édition courante (par id).
+
+function ArchiveEditor({ closing, onClose }: { closing: string; onClose: () => void }) {
+  const [edition, setEdition] = useState<FamileoEdition | null>(null);
+  const [faces, setFaces] = useState<GazetteFace[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [detecting, setDetecting] = useState(false);
+  const [captioning, setCaptioning] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [regenMoment, setRegenMoment] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadEdition = useCallback(async () => {
+    try {
+      const { data } = await api.get<FamileoEdition>(`/api/famileo/editions/${closing}`);
+      setEdition(data);
+    } catch {
+      setError("Impossible de charger cette gazette.");
+    } finally {
+      setLoading(false);
+    }
+  }, [closing]);
+
+  const loadFaces = useCallback(async () => {
+    try {
+      const { data } = await api.get<GazetteFace[]>(`/api/famileo/editions/${closing}/faces`);
+      setFaces(data);
+    } catch {
+      /* non bloquant */
+    }
+  }, [closing]);
+
+  useEffect(() => {
+    loadEdition();
+    loadFaces();
+  }, [loadEdition, loadFaces]);
+
+  const detectFaces = async () => {
+    setDetecting(true);
+    setError(null);
+    try {
+      const { data } = await api.post<GazetteFace[]>(`/api/famileo/editions/${closing}/faces/detect`);
+      setFaces(data);
+    } catch {
+      setError("La reconnaissance des visages a échoué.");
+    } finally {
+      setDetecting(false);
+    }
+  };
+
+  const nameFace = async (faceId: number, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    try {
+      await api.post(`/api/famileo/faces/${faceId}/name`, { name: trimmed });
+      await loadFaces();
+    } catch {
+      setError("Impossible d'enregistrer cette personne.");
+    }
+  };
+
+  const regenCaptions = async () => {
+    setCaptioning(true);
+    setError(null);
+    try {
+      const { data } = await api.post<FamileoEdition>(
+        `/api/famileo/editions/${closing}/captions?force=true`
+      );
+      setEdition(data);
+    } catch {
+      setError("La génération des légendes a échoué.");
+    } finally {
+      setCaptioning(false);
+    }
+  };
+
+  const patchPhoto = async (
+    photoId: number,
+    patch: { caption?: string; include?: boolean; taken_at?: string | null }
+  ) => {
+    setEdition((prev) => prev && applyPhotoPatch(prev, photoId, patch));
+    try {
+      await api.patch(`/api/famileo/photos/${photoId}`, patch);
+    } catch {
+      setError("Modification non enregistrée.");
+      loadEdition();
+    }
+  };
+
+  const saveMomentContext = async (momentId: number, context: string, regenerate: boolean) => {
+    if (regenerate) setRegenMoment(momentId);
+    try {
+      const { data } = await api.patch<FamileoMoment>(`/api/famileo/moments/${momentId}`, {
+        context,
+        regenerate,
+      });
+      setEdition((prev) => prev && replaceMoment(prev, data));
+    } catch {
+      setError("Contexte non enregistré.");
+    } finally {
+      setRegenMoment(null);
+    }
+  };
+
+  const doPdf = async () => {
+    setPdfBusy(true);
+    setError(null);
+    try {
+      const resp = await api.get(`/api/famileo/editions/${closing}/pdf`, { responseType: "blob" });
+      const url = window.URL.createObjectURL(resp.data as Blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gazette-${closing}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      setError("PDF indisponible (aucune photo « à publier » ?).");
+    } finally {
+      setPdfBusy(false);
+    }
+  };
+
+  const toConfirm = faces.filter((f) => !f.confirmed).length;
+
+  return (
+    <div className="min-h-screen bg-stone-50 pb-24">
+      <header className="sticky top-0 z-20 bg-white border-b border-stone-200 px-4 py-3 flex items-center gap-3">
+        <button onClick={onClose} className="text-stone-500 hover:text-stone-800" title="Retour à la gazette">
+          <ArrowLeft size={20} />
+        </button>
+        <div className="flex-1 min-w-0">
+          <h1 className="font-semibold text-stone-800 leading-tight">Édition archivée</h1>
+          {edition?.closing_label && (
+            <p className="text-xs text-stone-500 truncate">{edition.closing_label}</p>
+          )}
+        </div>
+        {edition?.status && (
+          <span className="text-xs px-2 py-0.5 rounded-full bg-stone-100 text-stone-600 border border-stone-200">
+            {edition.status}
+          </span>
+        )}
+      </header>
+
+      {error && (
+        <div className="mx-4 mt-3 px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-sm">
+          {error}
+        </div>
+      )}
+
+      {loading || !edition ? (
+        <div className="min-h-[40vh] flex items-center justify-center text-stone-400">
+          <Loader2 className="animate-spin" />
+        </div>
+      ) : (
+        <>
+          <div className="p-4">
+            <div className="bg-white rounded-xl border border-stone-200 p-4">
+              <p className="text-sm text-stone-600">
+                <strong>{edition.included_count}</strong> photo(s) à publier ·{" "}
+                <strong>{toConfirm}</strong> visage(s) à confirmer
+              </p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  onClick={detectFaces}
+                  disabled={detecting}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-stone-800 text-white text-sm disabled:opacity-50"
+                >
+                  {detecting ? <Loader2 size={15} className="animate-spin" /> : <UserCheck size={15} />}
+                  Reconnaître les visages
+                </button>
+                <button
+                  onClick={regenCaptions}
+                  disabled={captioning}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50"
+                >
+                  {captioning ? <Loader2 size={15} className="animate-spin" /> : <Sparkles size={15} />}
+                  Régénérer les légendes
+                </button>
+                <button
+                  onClick={doPdf}
+                  disabled={pdfBusy || edition.included_count === 0}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50"
+                >
+                  {pdfBusy ? <Loader2 size={15} className="animate-spin" /> : <FileText size={15} />}
+                  PDF
+                </button>
+              </div>
+              <p className="mt-3 text-xs text-stone-400">
+                Reconnais les visages, confirme qui est qui ci-dessous, puis régénère les légendes :
+                les prénoms confirmés apparaîtront dedans.
+              </p>
+            </div>
+          </div>
+
+          <div className="px-4 pb-1">
+            <FacesPanel faces={faces} onName={nameFace} onRefresh={loadFaces} />
+          </div>
+
+          <div className="px-4 space-y-5">
+            {edition.moments.map((m) => (
+              <MomentCard
+                key={m.id}
+                moment={m}
+                regenerating={regenMoment === m.id}
+                onSaveContext={saveMomentContext}
+                onPatchPhoto={patchPhoto}
+              />
+            ))}
+          </div>
         </>
       )}
     </div>
@@ -393,9 +627,10 @@ interface ArchivesPanelProps {
   archives: GazetteEditionSummary[];
   pdfBusy: string | null;
   onPdf: (closing: string) => void;
+  onOpen: (closing: string) => void;
 }
 
-function ArchivesPanel({ archives, pdfBusy, onPdf }: ArchivesPanelProps) {
+function ArchivesPanel({ archives, pdfBusy, onPdf, onOpen }: ArchivesPanelProps) {
   if (archives.length === 0) return null;
   return (
     <div className="px-4 pt-6 pb-2">
@@ -425,6 +660,14 @@ function ArchivesPanel({ archives, pdfBusy, onPdf }: ArchivesPanelProps) {
                 {a.included_count} photo(s) publiée(s) · {a.photo_count} au total
               </p>
             </div>
+            <button
+              onClick={() => onOpen(a.closing_date)}
+              title="Ouvrir : nommer les personnes, régénérer les légendes"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm flex-shrink-0"
+            >
+              <UserCheck size={15} />
+              Ouvrir
+            </button>
             <button
               onClick={() => onPdf(a.closing_date)}
               disabled={pdfBusy !== null || a.included_count === 0}

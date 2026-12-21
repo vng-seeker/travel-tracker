@@ -46,6 +46,7 @@ from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_
 from .services.geocoding import reverse_geocode, reverse_geocode_city, forward_geocode, geocode_country
 from .services import famileo as famileo_svc
 from .services import famileo_publish as famileo_pub
+from .services import famileo_pdf
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
 from .services.zip_import import extract_and_ingest_zip
 from .services import downloads as downloads_svc
@@ -955,6 +956,27 @@ async def famileo_export_current(db: Session = Depends(get_db), _: dict = Depend
     return FileResponse(zip_path, media_type="application/zip", filename=download_name)
 
 
+async def _gazette_pdf_response(db: Session, closing: date) -> Response:
+    html_str = famileo_pdf.build_gazette_html(db, closing)
+    if not html_str:
+        raise HTTPException(status_code=404, detail="Rien à exporter (aucune photo « à publier »)")
+    # WeasyPrint rendering is CPU-heavy → off the event loop.
+    pdf_bytes = await run_in_threadpool(famileo_pdf.render_pdf, html_str)
+    name = f"gazette-{closing.isoformat()}.pdf"
+    return Response(
+        content=pdf_bytes, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@app.get("/api/famileo/editions/current/pdf")
+async def famileo_pdf_current(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        raise HTTPException(status_code=400, detail="Cycle Famileo non configuré")
+    return await _gazette_pdf_response(db, closing)
+
+
 @app.post("/api/famileo/editions/current/publish")
 async def famileo_publish_current(
     limit: int | None = None, _: dict = Depends(auth.require_admin)
@@ -979,6 +1001,14 @@ def famileo_edition_detail(
     """A past edition, read-only (Archives). Declared after all /editions/current/*
     routes so « current » never matches this {closing} parameter."""
     return _famileo_edition_payload(db, closing)
+
+
+@app.get("/api/famileo/editions/{closing}/pdf")
+async def famileo_pdf_edition(
+    closing: date, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)
+):
+    """Souvenir PDF of a past edition (Archives download)."""
+    return await _gazette_pdf_response(db, closing)
 
 
 # ── Auth (owner login) ───────────────────────────────────

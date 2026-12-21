@@ -19,6 +19,7 @@ import {
   Download,
   FolderTree,
   Newspaper,
+  Contact,
 } from "lucide-react";
 import api from "./api/client";
 import TripDashboard from "./components/TripDashboard/TripDashboard";
@@ -35,6 +36,7 @@ import ShareManager from "./components/Shared/ShareManager";
 import AccountsPanel from "./components/Auth/AccountsPanel";
 import DownloadsPanel from "./components/Downloads/DownloadsPanel";
 import Gazette from "./components/Gazette/Gazette";
+import GlobalDirectory from "./components/People/GlobalDirectory";
 import type { Trip, Photo, DayInfo, TripStats, ViewMode, SessionInfo, Folder } from "./types";
 
 async function logout() {
@@ -89,6 +91,7 @@ export default function App() {
   const [showAccounts, setShowAccounts] = useState(false);
   const [showDownloads, setShowDownloads] = useState(false);
   const [showGazette, setShowGazette] = useState(false);
+  const [showDirectory, setShowDirectory] = useState(false);
   const [currentUsername, setCurrentUsername] = useState<string | null>(null);
 
   // Upload queue state (lives at App level to persist across tab switches)
@@ -402,6 +405,11 @@ export default function App() {
     return <Gazette onBack={() => setShowGazette(false)} />;
   }
 
+  // Annuaire global des identités — top-level screen, independent of any trip.
+  if (showDirectory) {
+    return <GlobalDirectory onBack={() => setShowDirectory(false)} />;
+  }
+
   // Dashboard view
   if (!selectedTrip) {
     return (
@@ -414,6 +422,14 @@ export default function App() {
           >
             <Newspaper size={15} />
             <span className="hidden sm:inline">Gazette</span>
+          </button>
+          <button
+            onClick={() => setShowDirectory(true)}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/80 border border-stone-200 text-stone-500 hover:text-stone-700 hover:bg-white text-sm shadow-sm"
+            title="Annuaire des personnes"
+          >
+            <Contact size={15} />
+            <span className="hidden sm:inline">Annuaire</span>
           </button>
           <button
             onClick={() => setShowAccounts(true)}

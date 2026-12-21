@@ -175,9 +175,13 @@ class PersonCreate(BaseModel):
     description: str | None = None
 
 
+class MergePayload(BaseModel):
+    source_id: int
+
+
 class PersonOut(BaseModel):
     id: int
-    trip_id: int
+    trip_id: int | None = None
     name: str
     role: str | None = None
     description: str | None = None

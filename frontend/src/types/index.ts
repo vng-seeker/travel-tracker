@@ -214,6 +214,20 @@ export interface FamileoMoment {
   photos: FamileoPhoto[];
 }
 
+export interface DirectoryPerson {
+  id: number;
+  trip_id: number | null;
+  name: string;
+  role: string | null;
+  description: string | null;
+  face_count: number;
+  photo_count: number;
+  gazette_count: number;
+  sample_crops: string[];
+  trips: { id: number; name: string }[];
+  created_at: string | null;
+}
+
 export interface GazetteFace {
   face_id: number;
   famileo_photo_id: number | null;

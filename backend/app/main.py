@@ -26,7 +26,7 @@ from .schemas import (
     BulkDeleteRequest,
     FolderCreate, FolderUpdate, FolderOut, PhotoMoveRequest, TripAccessOut,
     DaySummaryOut, DaySummaryUpdate, GenerateSummaryRequest, TripStatsOut,
-    PersonCreate, PersonOut, FaceOut, AssignFacesRequest, FaceGroupOut,
+    PersonCreate, PersonOut, FaceOut, AssignFacesRequest, FaceGroupOut, MergePayload,
     AlbumGenerateRequest, AlbumOut,
     AlbumSaveRequest, SavedAlbumSummary, SavedAlbumFull,
     AppSettingsOut, AppSettingsUpdate,
@@ -2293,6 +2293,68 @@ def assign_faces(db: Session, person_id: int, face_ids: list[int]) -> int:
     )
 
 
+def merge_people(db: Session, target_id: int, source_id: int) -> Person:
+    """Merge the ``source`` identity into ``target``: reassign every face, fill the
+    target's empty role/description from the source, delete the source. Raises
+    ValueError on a self-merge, KeyError if either person is missing."""
+    if target_id == source_id:
+        raise ValueError("Impossible de fusionner une personne avec elle-même")
+    target = db.get(Person, target_id)
+    source = db.get(Person, source_id)
+    if target is None or source is None:
+        raise KeyError((target_id, source_id))
+    db.query(Face).filter(Face.person_id == source_id).update(
+        {"person_id": target_id}, synchronize_session="fetch"
+    )
+    if not target.role and source.role:
+        target.role = source.role
+    if not target.description and source.description:
+        target.description = source.description
+    db.delete(source)
+    db.commit()
+    db.refresh(target)
+    return target
+
+
+def list_all_people(db: Session) -> list[dict]:
+    """Every identity app-wide, with where it appears (trips + gazette) and counts.
+    Powers the global directory. Ordered by name."""
+    people = db.query(Person).order_by(func.lower(Person.name)).all()
+    result = []
+    for p in people:
+        faces = db.query(Face).filter(Face.person_id == p.id).all()
+        trip_photo_ids = [f.photo_id for f in faces if f.photo_id is not None]
+        gazette_photo_ids = {f.famileo_photo_id for f in faces if f.famileo_photo_id is not None}
+        trip_ids = set()
+        if p.trip_id is not None:
+            trip_ids.add(p.trip_id)
+        if trip_photo_ids:
+            for (tid,) in db.query(Photo.trip_id).filter(Photo.id.in_(trip_photo_ids)).distinct():
+                if tid is not None:
+                    trip_ids.add(tid)
+        trips = []
+        if trip_ids:
+            trips = [
+                {"id": t.id, "name": t.name}
+                for t in db.query(Trip).filter(Trip.id.in_(trip_ids)).all()
+            ]
+            trips.sort(key=lambda x: x["name"].lower())
+        result.append({
+            "id": p.id,
+            "trip_id": p.trip_id,
+            "name": p.name,
+            "role": p.role,
+            "description": p.description,
+            "face_count": len(faces),
+            "photo_count": len(set(trip_photo_ids)) + len(gazette_photo_ids),
+            "gazette_count": len(gazette_photo_ids),
+            "sample_crops": [f.crop_path for f in faces[:5] if f.crop_path],
+            "trips": trips,
+            "created_at": p.created_at.isoformat() if p.created_at else None,
+        })
+    return result
+
+
 def name_face(db: Session, face_id: int, name: str) -> Person:
     """Confirm a gazette face as a named person in one step: find the identity by
     name (case-insensitive) or create it, assign the face and mark it confirmed.
@@ -2951,6 +3013,24 @@ async def create_person(trip_id: int, payload: PersonCreate, db: Session = Depen
     data["photo_count"] = 0
     data["sample_crops"] = []
     return data
+
+
+@app.get("/api/people")
+async def list_global_people(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Global directory: every identity app-wide, with provenance (trips + gazette)."""
+    return list_all_people(db)
+
+
+@app.post("/api/people/{person_id}/merge")
+async def merge_person(person_id: int, payload: MergePayload, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Merge the source identity into this one (person_id = target kept)."""
+    try:
+        target = merge_people(db, person_id, payload.source_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Personne non trouvée")
+    return {"id": target.id, "name": target.name}
 
 
 @app.post("/api/people", response_model=PersonOut)

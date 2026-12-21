@@ -81,7 +81,10 @@ def build_gazette_html(db: Session, closing: date, web_dir: Path | str | None = 
         return ""
 
     def _src(p: "FamileoPhoto") -> str:
-        return "file://" + (base / (p.web_path or p.filename)).as_posix()
+        # resolve() → absolute (famileo_web_path defaults to a RELATIVE path, and
+        # a bare "file://" + relative path makes WeasyPrint read the first segment
+        # as a host → empty images). as_uri() also percent-encodes special chars.
+        return (base / (p.web_path or p.filename)).resolve().as_uri()
 
     esc = _html.escape
 

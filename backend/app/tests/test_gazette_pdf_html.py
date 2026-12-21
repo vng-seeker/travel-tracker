@@ -78,6 +78,22 @@ def test_html_photo_src_is_file_uri_under_web_dir(tmp_path):
         assert "file:///srv/web/Hanoi-0.jpg" in html
 
 
+def test_photo_src_is_absolute_even_with_relative_web_dir(tmp_path):
+    """Regression: famileo_web_path defaults to a RELATIVE path ('./data/...'),
+    so every img src must still be an absolute file:// URI (3 slashes), never the
+    broken 'file://data/...' form WeasyPrint reads as a host → empty images."""
+    import re
+
+    with _db(tmp_path) as db:
+        _edition_two_moments(db)
+        html = build_gazette_html(db, CLOSING, web_dir=Path("data/famileo/web"))
+        srcs = re.findall(r'<img[^>]+src="([^"]+)"', html)
+        assert srcs
+        for s in srcs:
+            assert s.startswith("file:///"), s
+        assert "file://data/" not in html
+
+
 def test_html_escapes_caption(tmp_path):
     with _db(tmp_path) as db:
         ed = GazetteEdition(closing_date=CLOSING, status="draft")

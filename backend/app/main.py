@@ -771,14 +771,9 @@ def famileo_set_family_note(payload: FamilyNotePayload, db: Session = Depends(ge
     return {"family_note": set_family_note(db, payload.family_note) or ""}
 
 
-@app.get("/api/famileo/faces")
-def famileo_list_faces(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
-    """Faces detected on the current edition's photos, with their proposed/confirmed
-    identity, so the owner can confirm who is who (only confirmed faces name)."""
-    closing = famileo_svc.current_closing()
-    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
-    if edition is None:
-        return []
+def _edition_faces_list(db: Session, edition: GazetteEdition) -> list[dict]:
+    """Faces on one edition's photos, with their proposed/confirmed identity, so
+    the owner can confirm who is who (only confirmed faces name)."""
     photo_ids = [p.id for p in db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id).all()]
     if not photo_ids:
         return []
@@ -796,6 +791,31 @@ def famileo_list_faces(db: Session = Depends(get_db), _: dict = Depends(auth.req
             "confirmed": bool(f.confirmed),
         })
     return out
+
+
+def backfill_edition_faces(db: Session, edition: GazetteEdition) -> int:
+    """(Re)run face detection + annuaire auto-matching on an edition's photos, so
+    a gazette prepared before that step (or a fresh one) gets named identities to
+    confirm. Idempotent per photo (``detect_and_store_famileo_faces`` skips photos
+    that already have faces). CPU-heavy — call off the event loop. Returns the
+    number of faces stored this pass."""
+    photos = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id).all()
+    known = famileo_svc.global_known_people(db)
+    total = 0
+    for p in photos:
+        total += famileo_svc.detect_and_store_famileo_faces(db, p, known_people=known)
+    db.commit()
+    return total
+
+
+@app.get("/api/famileo/faces")
+def famileo_list_faces(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Faces on the current edition's photos (see ``_edition_faces_list``)."""
+    closing = famileo_svc.current_closing()
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
+    if edition is None:
+        return []
+    return _edition_faces_list(db, edition)
 
 
 @app.post("/api/famileo/faces/{face_id}/name")
@@ -862,6 +882,25 @@ async def _generate_caption_for(photo_id: int, context: str | None) -> None:
             db.commit()
 
 
+def _edition_payload_after_writes(db: Session, closing: date | None) -> FamileoEditionOut:
+    """Edition payload AFTER expiring the request session's identity map, so
+    captions written in the per-photo sub-sessions of ``_generate_caption_for``
+    are reflected — otherwise ``_caption_targets`` has already cached those rows in
+    ``db`` and the payload serves their stale captions."""
+    db.expire_all()
+    return _famileo_edition_payload(db, closing)
+
+
+def _caption_targets(db: Session, edition: GazetteEdition, force: bool) -> list[tuple[int, str | None]]:
+    """``(photo_id, moment context)`` for the edition's candidates to (re)caption.
+    Without ``force``, only photos lacking a caption. Context is resolved now so
+    generation can run on fresh per-photo sessions afterwards."""
+    q = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id, FamileoPhoto.is_candidate.is_(True))
+    if not force:
+        q = q.filter((FamileoPhoto.caption.is_(None)) | (FamileoPhoto.caption == ""))
+    return [(p.id, (p.moment.context if p.moment else None)) for p in q.all()]
+
+
 @app.post("/api/famileo/editions/current/captions", response_model=FamileoEditionOut)
 async def famileo_generate_captions(
     force: bool = False,
@@ -874,14 +913,9 @@ async def famileo_generate_captions(
     edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first() if closing else None
     if edition is None:
         raise HTTPException(status_code=404, detail="Aucune édition préparée")
-    q = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id, FamileoPhoto.is_candidate.is_(True))
-    if not force:
-        q = q.filter((FamileoPhoto.caption.is_(None)) | (FamileoPhoto.caption == ""))
-    # (photo_id, moment context) — resolve context now, generate after.
-    targets = [(p.id, (p.moment.context if p.moment else None)) for p in q.all()]
-    for pid, ctx in targets:
+    for pid, ctx in _caption_targets(db, edition, force):
         await _generate_caption_for(pid, ctx)
-    return _famileo_current_payload(db)
+    return _edition_payload_after_writes(db, closing)
 
 
 def _famileo_photo_or_404(db: Session, photo_id: int) -> FamileoPhoto:
@@ -1009,6 +1043,45 @@ async def famileo_pdf_edition(
 ):
     """Souvenir PDF of a past edition (Archives download)."""
     return await _gazette_pdf_response(db, closing)
+
+
+def _edition_or_404(db: Session, closing: date) -> GazetteEdition:
+    edition = db.query(GazetteEdition).filter(GazetteEdition.closing_date == closing).first()
+    if edition is None:
+        raise HTTPException(status_code=404, detail="Aucune édition préparée")
+    return edition
+
+
+@app.get("/api/famileo/editions/{closing}/faces")
+def famileo_edition_faces(
+    closing: date, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)
+):
+    """Faces of a past edition's photos, with proposed/confirmed identities."""
+    return _edition_faces_list(db, _edition_or_404(db, closing))
+
+
+@app.post("/api/famileo/editions/{closing}/faces/detect")
+async def famileo_edition_detect_faces(
+    closing: date, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)
+):
+    """Backfill: run face detection + annuaire matching on a past edition's photos
+    (for a gazette prepared before that step existed), then return its faces to
+    confirm. CPU-heavy → off the event loop."""
+    edition = _edition_or_404(db, closing)
+    await run_in_threadpool(backfill_edition_faces, db, edition)
+    return _edition_faces_list(db, edition)
+
+
+@app.post("/api/famileo/editions/{closing}/captions", response_model=FamileoEditionOut)
+async def famileo_edition_captions(
+    closing: date, force: bool = False,
+    db: Session = Depends(get_db), _: dict = Depends(auth.require_admin),
+):
+    """Regenerate captions for a past edition (same rules as the current one)."""
+    edition = _edition_or_404(db, closing)
+    for pid, ctx in _caption_targets(db, edition, force):
+        await _generate_caption_for(pid, ctx)
+    return _edition_payload_after_writes(db, closing)
 
 
 # ── Auth (owner login) ───────────────────────────────────

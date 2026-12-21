@@ -253,6 +253,16 @@ export interface FamileoEdition {
   moments: FamileoMoment[];
 }
 
+export interface GazetteEditionSummary {
+  closing_date: string;
+  closing_label: string;
+  status: string | null;
+  prepared_at: string | null;
+  included_count: number;
+  photo_count: number;
+  cover_photo_id: number | null;
+}
+
 export interface SessionInfo {
   authenticated: boolean;
   role: "admin" | "share" | null;

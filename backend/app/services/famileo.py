@@ -346,6 +346,29 @@ def prepare_edition(closing: date) -> int:
         return edition.id
 
 
+def included_photos_ordered(db: Session, edition) -> list:
+    """An edition's « à publier » photos, in moment-position then chronological
+    order — the canonical order for export, publish and the souvenir PDF."""
+    from ..models import FamileoPhoto, GazetteMoment
+
+    moments = (
+        db.query(GazetteMoment)
+        .filter(GazetteMoment.edition_id == edition.id)
+        .order_by(GazetteMoment.position)
+        .all()
+    )
+    ordered: list = []
+    for m in moments:
+        photos = (
+            db.query(FamileoPhoto)
+            .filter(FamileoPhoto.moment_id == m.id, FamileoPhoto.include.is_(True))
+            .all()
+        )
+        photos.sort(key=lambda p: (p.taken_at or p.created_at or datetime.min))
+        ordered.extend(photos)
+    return ordered
+
+
 def build_export(closing: date) -> tuple[str, str] | None:
     """Zip the edition's to-publish photos (web renditions) + a legendes.txt, in
     moment then chronological order. Returns (zip_path, download_name) or None if

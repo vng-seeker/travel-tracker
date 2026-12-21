@@ -46,6 +46,7 @@ from .services.ai_analyzer import analyze_photo, generate_day_summary, generate_
 from .services.geocoding import reverse_geocode, reverse_geocode_city, forward_geocode, geocode_country
 from .services import famileo as famileo_svc
 from .services import famileo_publish as famileo_pub
+from .services import famileo_pdf
 from .services.face_detection import detect_faces, find_matching_person, cluster_faces
 from .services.zip_import import extract_and_ingest_zip
 from .services import downloads as downloads_svc
@@ -689,8 +690,35 @@ def _famileo_moment_out(db: Session, m: GazetteMoment) -> FamileoMomentOut:
     )
 
 
+def list_editions(db: Session) -> list[dict]:
+    """All gazette editions, most recent first, each with its counts and a cover
+    photo id (the first « à publier » photo), for the Archives list."""
+    editions = (
+        db.query(GazetteEdition).order_by(GazetteEdition.closing_date.desc()).all()
+    )
+    out: list[dict] = []
+    for ed in editions:
+        included = famileo_svc.included_photos_ordered(db, ed)
+        photo_count = (
+            db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == ed.id).count()
+        )
+        out.append({
+            "closing_date": ed.closing_date,
+            "closing_label": famileo_svc.closing_label(ed.closing_date),
+            "status": ed.status,
+            "prepared_at": ed.prepared_at,
+            "included_count": len(included),
+            "photo_count": photo_count,
+            "cover_photo_id": included[0].id if included else None,
+        })
+    return out
+
+
 def _famileo_current_payload(db: Session) -> FamileoEditionOut:
-    closing = famileo_svc.current_closing()
+    return _famileo_edition_payload(db, famileo_svc.current_closing())
+
+
+def _famileo_edition_payload(db: Session, closing: date | None) -> FamileoEditionOut:
     if closing is None:
         return FamileoEditionOut(
             closing_date=None, closing_label=None, status=None, prepared=False,
@@ -782,6 +810,12 @@ def famileo_name_face(face_id: int, payload: NameFacePayload, db: Session = Depe
 @app.get("/api/famileo/editions/current", response_model=FamileoEditionOut)
 def famileo_current_edition(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
     return _famileo_current_payload(db)
+
+
+@app.get("/api/famileo/editions")
+def famileo_list_editions(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    """Archives : toutes les éditions passées, plus récente d'abord."""
+    return list_editions(db)
 
 
 @app.post("/api/famileo/editions/current/prepare", response_model=FamileoEditionOut)
@@ -922,6 +956,27 @@ async def famileo_export_current(db: Session = Depends(get_db), _: dict = Depend
     return FileResponse(zip_path, media_type="application/zip", filename=download_name)
 
 
+async def _gazette_pdf_response(db: Session, closing: date) -> Response:
+    html_str = famileo_pdf.build_gazette_html(db, closing)
+    if not html_str:
+        raise HTTPException(status_code=404, detail="Rien à exporter (aucune photo « à publier »)")
+    # WeasyPrint rendering is CPU-heavy → off the event loop.
+    pdf_bytes = await run_in_threadpool(famileo_pdf.render_pdf, html_str)
+    name = f"gazette-{closing.isoformat()}.pdf"
+    return Response(
+        content=pdf_bytes, media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{name}"'},
+    )
+
+
+@app.get("/api/famileo/editions/current/pdf")
+async def famileo_pdf_current(db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)):
+    closing = famileo_svc.current_closing()
+    if closing is None:
+        raise HTTPException(status_code=400, detail="Cycle Famileo non configuré")
+    return await _gazette_pdf_response(db, closing)
+
+
 @app.post("/api/famileo/editions/current/publish")
 async def famileo_publish_current(
     limit: int | None = None, _: dict = Depends(auth.require_admin)
@@ -937,6 +992,23 @@ async def famileo_publish_current(
         return await run_in_threadpool(famileo_pub.publish_edition, closing, limit)
     except famileo_pub.FamileoError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.get("/api/famileo/editions/{closing}", response_model=FamileoEditionOut)
+def famileo_edition_detail(
+    closing: date, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)
+):
+    """A past edition, read-only (Archives). Declared after all /editions/current/*
+    routes so « current » never matches this {closing} parameter."""
+    return _famileo_edition_payload(db, closing)
+
+
+@app.get("/api/famileo/editions/{closing}/pdf")
+async def famileo_pdf_edition(
+    closing: date, db: Session = Depends(get_db), _: dict = Depends(auth.require_admin)
+):
+    """Souvenir PDF of a past edition (Archives download)."""
+    return await _gazette_pdf_response(db, closing)
 
 
 # ── Auth (owner login) ───────────────────────────────────

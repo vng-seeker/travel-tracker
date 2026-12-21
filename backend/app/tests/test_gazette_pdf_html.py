@@ -44,14 +44,16 @@ def _edition_two_moments(db):
     return ed
 
 
-def test_html_cover_has_period_title_and_family_note(tmp_path):
+def test_html_cover_has_period_and_title_but_no_family_note(tmp_path):
     with _db(tmp_path) as db:
         db.add(GazetteSettings(id=1, family_note="Linh aime le thé"))
         _edition_two_moments(db)
         html = build_gazette_html(db, CLOSING, web_dir=Path("/srv/web"))
         assert "Gazette" in html
         assert "février 2026" in html.lower() or "fevrier" in html.lower() or "2026" in html
-        assert "Linh aime le thé" in html
+        # Le « mot de la famille » (profil interne) ne doit plus figurer.
+        assert "Linh aime le thé" not in html
+        assert "mot de la famille" not in html.lower()
 
 
 def test_html_includes_only_included_photos_with_captions(tmp_path):

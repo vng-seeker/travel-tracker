@@ -3,10 +3,10 @@
 Two layers, split on purpose:
 
 * ``build_gazette_html`` — a pure, fully testable function that composes the
-  HTML: a full-bleed cover, an optional « mot de la famille », then one section
-  per moment (« à publier » photos only, in the canonical order) with elegant
-  captions. Images and bundled fonts are referenced by absolute ``file://``
-  URIs so WeasyPrint reads them off disk (no auth, no network).
+  HTML: a full-bleed cover, then one section per moment (« à publier » photos
+  only, in the canonical order) with elegant captions. Images and bundled fonts
+  are referenced by absolute ``file://`` URIs so WeasyPrint reads them off disk
+  (no auth, no network).
 * ``render_pdf`` — a thin WeasyPrint boundary. WeasyPrint needs Pango/Cairo,
   present only in the built backend image, so it is smoke-tested separately,
   never in the unit suite.
@@ -95,14 +95,6 @@ body {{ font-family:'Garamond', Georgia, serif; color: var(--ink); margin: 0;
 .cover-period {{ font-family:'Garamond'; font-style:italic; font-size:16pt; color:#f3e6d2; }}
 .cover-tick {{ width:1.7cm; height:3px; background:var(--accent); margin:.2cm 0 .7cm; }}
 
-/* ── Mot de la famille ───────────────────────────────── */
-.intro {{ page-break-before: always; page-break-after: always; padding-top: 6cm; text-align:center; }}
-.intro .label {{ font-family:'Garamond'; text-transform:uppercase; letter-spacing:.34em;
-  font-size:10pt; color:var(--accent); margin-bottom:.8cm; }}
-.intro p {{ font-family:'Garamond'; font-style:italic; font-size:16pt; line-height:1.7;
-  color:#4a4238; max-width:13cm; margin:0 auto; white-space:pre-wrap; }}
-.intro .flourish {{ width:2cm; height:2px; background:var(--accent-soft); margin:1cm auto 0; }}
-
 /* ── Moment ──────────────────────────────────────────── */
 .moment {{ page-break-before: always; }}
 .moment .eyebrow {{ font-family:'Garamond'; text-transform:uppercase; letter-spacing:.3em;
@@ -121,7 +113,7 @@ figcaption {{ font-family:'Garamond'; font-style:italic; font-size:13pt; line-he
 def build_gazette_html(db: Session, closing: date, web_dir: Path | str | None = None) -> str:
     """Compose the souvenir HTML for ``closing``'s edition. Returns "" when the
     edition is absent or has no « à publier » photo."""
-    from ..models import FamileoPhoto, GazetteEdition, GazetteMoment, GazetteSettings
+    from ..models import FamileoPhoto, GazetteEdition, GazetteMoment
 
     base = Path(web_dir) if web_dir is not None else Path(settings.famileo_web_path)
     edition = (
@@ -141,9 +133,6 @@ def build_gazette_html(db: Session, closing: date, web_dir: Path | str | None = 
 
     esc = _html.escape
 
-    gs = db.get(GazetteSettings, 1)
-    family_note = ((gs.family_note if gs else None) or "").strip()
-
     hero = ordered[0]
     parts: list[str] = []
 
@@ -157,14 +146,6 @@ def build_gazette_html(db: Session, closing: date, web_dir: Path | str | None = 
     parts.append('<div class="cover-tick"></div>')
     parts.append(f'<div class="cover-period">{esc(_period_label(closing))}</div>')
     parts.append('</div></section>')
-
-    # Mot de la famille
-    if family_note:
-        parts.append('<section class="intro">')
-        parts.append('<div class="label">Le mot de la famille</div>')
-        parts.append(f'<p>{esc(family_note)}</p>')
-        parts.append('<div class="flourish"></div>')
-        parts.append('</section>')
 
     # Moments
     moments = (

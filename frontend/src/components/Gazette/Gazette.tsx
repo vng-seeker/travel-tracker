@@ -12,9 +12,17 @@ import {
   CheckSquare,
   Square,
   Check,
+  FileText,
+  Archive,
 } from "lucide-react";
 import api from "../../api/client";
-import type { FamileoEdition, FamileoMoment, FamileoPhoto, GazetteFace } from "../../types";
+import type {
+  FamileoEdition,
+  FamileoMoment,
+  FamileoPhoto,
+  GazetteFace,
+  GazetteEditionSummary,
+} from "../../types";
 
 interface GazetteProps {
   onBack: () => void;
@@ -37,6 +45,8 @@ export default function Gazette({ onBack }: GazetteProps) {
 
   const [familyNote, setFamilyNote] = useState("");
   const [faces, setFaces] = useState<GazetteFace[]>([]);
+  const [pdfBusy, setPdfBusy] = useState<string | null>(null);
+  const [archives, setArchives] = useState<GazetteEditionSummary[]>([]);
 
   const load = useCallback(async () => {
     try {
@@ -68,11 +78,21 @@ export default function Gazette({ onBack }: GazetteProps) {
     }
   }, []);
 
+  const loadArchives = useCallback(async () => {
+    try {
+      const { data } = await api.get<GazetteEditionSummary[]>("/api/famileo/editions");
+      setArchives(data);
+    } catch {
+      /* non bloquant */
+    }
+  }, []);
+
   useEffect(() => {
     load();
     loadNote();
     loadFaces();
-  }, [load, loadNote, loadFaces]);
+    loadArchives();
+  }, [load, loadNote, loadFaces, loadArchives]);
 
   const saveNote = async (note: string) => {
     try {
@@ -142,6 +162,30 @@ export default function Gazette({ onBack }: GazetteProps) {
       setError("Rien à exporter, ou export impossible.");
     } finally {
       setExporting(false);
+    }
+  };
+
+  const doPdf = async (closing?: string) => {
+    const key = closing ?? "current";
+    setPdfBusy(key);
+    setError(null);
+    try {
+      const path = closing
+        ? `/api/famileo/editions/${closing}/pdf`
+        : `/api/famileo/editions/current/pdf`;
+      const resp = await api.get(path, { responseType: "blob" });
+      const url = window.URL.createObjectURL(resp.data as Blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `gazette-${closing ?? edition?.closing_date ?? "souvenir"}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+    } catch {
+      setError("PDF indisponible (aucune photo « à publier » ?).");
+    } finally {
+      setPdfBusy(null);
     }
   };
 
@@ -275,6 +319,15 @@ export default function Gazette({ onBack }: GazetteProps) {
                   Exporter
                 </button>
                 <button
+                  onClick={() => doPdf()}
+                  disabled={pdfBusy !== null || edition!.included_count === 0}
+                  title="Télécharger un beau PDF souvenir (pour la famille hors Famileo)"
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50"
+                >
+                  {pdfBusy === "current" ? <Loader2 size={15} className="animate-spin" /> : <FileText size={15} />}
+                  PDF
+                </button>
+                <button
                   onClick={() => doPublish()}
                   disabled={publishing || edition!.included_count === 0}
                   className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-emerald-600 text-white text-sm disabled:opacity-50"
@@ -322,8 +375,72 @@ export default function Gazette({ onBack }: GazetteProps) {
               />
             ))}
           </div>
+
+          <ArchivesPanel
+            archives={archives.filter((a) => a.closing_date !== edition!.closing_date)}
+            pdfBusy={pdfBusy}
+            onPdf={doPdf}
+          />
         </>
       )}
+    </div>
+  );
+}
+
+// ── Archives (éditions passées) ──────────────────────────────
+
+interface ArchivesPanelProps {
+  archives: GazetteEditionSummary[];
+  pdfBusy: string | null;
+  onPdf: (closing: string) => void;
+}
+
+function ArchivesPanel({ archives, pdfBusy, onPdf }: ArchivesPanelProps) {
+  if (archives.length === 0) return null;
+  return (
+    <div className="px-4 pt-6 pb-2">
+      <h3 className="flex items-center gap-2 text-sm font-semibold text-stone-700 mb-3">
+        <Archive size={16} /> Archives
+      </h3>
+      <div className="space-y-2">
+        {archives.map((a) => (
+          <div
+            key={a.closing_date}
+            className="flex items-center gap-3 bg-white rounded-xl border border-stone-200 p-2.5"
+          >
+            {a.cover_photo_id ? (
+              <img
+                src={`/api/famileo/photos/${a.cover_photo_id}/thumb`}
+                alt=""
+                className="w-14 h-14 rounded-lg object-cover flex-shrink-0"
+              />
+            ) : (
+              <div className="w-14 h-14 rounded-lg bg-stone-100 flex items-center justify-center flex-shrink-0">
+                <Archive size={18} className="text-stone-300" />
+              </div>
+            )}
+            <div className="flex-1 min-w-0">
+              <p className="text-sm font-medium text-stone-700 truncate">{a.closing_label}</p>
+              <p className="text-xs text-stone-400">
+                {a.included_count} photo(s) publiée(s) · {a.photo_count} au total
+              </p>
+            </div>
+            <button
+              onClick={() => onPdf(a.closing_date)}
+              disabled={pdfBusy !== null || a.included_count === 0}
+              title="Télécharger le PDF souvenir de cette gazette"
+              className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white border border-stone-300 text-stone-700 text-sm disabled:opacity-50 flex-shrink-0"
+            >
+              {pdfBusy === a.closing_date ? (
+                <Loader2 size={15} className="animate-spin" />
+              ) : (
+                <FileText size={15} />
+              )}
+              PDF
+            </button>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }

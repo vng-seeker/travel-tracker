@@ -555,11 +555,11 @@ function ArchiveEditor({ closing, onClose }: { closing: string; onClose: () => v
         </div>
       )}
 
-      {loading || !edition ? (
+      {loading ? (
         <div className="min-h-[40vh] flex items-center justify-center text-stone-400">
           <Loader2 className="animate-spin" />
         </div>
-      ) : (
+      ) : !edition ? null : (
         <>
           <div className="p-4">
             <div className="bg-white rounded-xl border border-stone-200 p-4">

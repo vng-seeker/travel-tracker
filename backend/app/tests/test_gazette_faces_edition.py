@@ -16,7 +16,12 @@ from sqlalchemy.orm import Session
 
 from app.database import Base
 from app.models import Face, FamileoPhoto, GazetteEdition, GazetteMoment, Person
-from app.main import _caption_targets, _edition_faces_list, backfill_edition_faces
+from app.main import (
+    _caption_targets,
+    _edition_faces_list,
+    _edition_payload_after_writes,
+    backfill_edition_faces,
+)
 from app.services import famileo as famileo_svc
 
 CLOSING = date(2026, 2, 1)
@@ -98,6 +103,42 @@ def test_edition_faces_list_reports_proposed_identity(tmp_path):
         assert rows[0]["role"] == "fille"
         assert rows[0]["confirmed"] is False
         assert rows[0]["famileo_photo_id"] == photo.id
+
+
+# ── _edition_payload_after_writes (régression : légendes fraîches) ──
+
+def test_payload_after_writes_expires_cross_session_captions(tmp_path):
+    """Régression : le endpoint charge les photos candidates dans `db` (via
+    _caption_targets), puis _generate_caption_for écrit les nouvelles légendes
+    dans des sessions séparées. ``_edition_payload_after_writes`` doit expirer le
+    cache d'identité de `db`, sinon le payload (et toute référence déjà chargée)
+    reste périmé. On tient une référence chargée : sans expire elle garderait
+    « ancienne » ; après expire elle recharge « nouvelle »."""
+    engine = create_engine(f"sqlite:///{tmp_path}/t.db")
+    Base.metadata.create_all(engine)
+    db = Session(engine)
+    try:
+        ed = _edition(db, CLOSING, captions=["ancienne"])
+        # le endpoint fait d'abord ceci → charge la photo dans l'identity map de db
+        _caption_targets(db, ed, force=True)
+        held = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == ed.id).first()
+        assert held is not None and held.caption == "ancienne"
+
+        # une session séparée réécrit la légende (comme _generate_caption_for)
+        other = Session(engine)
+        p = other.query(FamileoPhoto).filter(FamileoPhoto.edition_id == ed.id).first()
+        p.caption = "nouvelle (avec prénom)"
+        other.commit()
+        other.close()
+
+        out = _edition_payload_after_writes(db, CLOSING)
+
+        # la référence déjà chargée doit refléter l'écriture (cache expiré)
+        assert held.caption == "nouvelle (avec prénom)"
+        caps = [ph.caption for m in out.moments for ph in m.photos]
+        assert "nouvelle (avec prénom)" in caps
+    finally:
+        db.close()
 
 
 # ── backfill_edition_faces ───────────────────────────────────

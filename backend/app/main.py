@@ -882,6 +882,15 @@ async def _generate_caption_for(photo_id: int, context: str | None) -> None:
             db.commit()
 
 
+def _edition_payload_after_writes(db: Session, closing: date | None) -> FamileoEditionOut:
+    """Edition payload AFTER expiring the request session's identity map, so
+    captions written in the per-photo sub-sessions of ``_generate_caption_for``
+    are reflected — otherwise ``_caption_targets`` has already cached those rows in
+    ``db`` and the payload serves their stale captions."""
+    db.expire_all()
+    return _famileo_edition_payload(db, closing)
+
+
 def _caption_targets(db: Session, edition: GazetteEdition, force: bool) -> list[tuple[int, str | None]]:
     """``(photo_id, moment context)`` for the edition's candidates to (re)caption.
     Without ``force``, only photos lacking a caption. Context is resolved now so
@@ -906,7 +915,7 @@ async def famileo_generate_captions(
         raise HTTPException(status_code=404, detail="Aucune édition préparée")
     for pid, ctx in _caption_targets(db, edition, force):
         await _generate_caption_for(pid, ctx)
-    return _famileo_current_payload(db)
+    return _edition_payload_after_writes(db, closing)
 
 
 def _famileo_photo_or_404(db: Session, photo_id: int) -> FamileoPhoto:
@@ -1072,7 +1081,7 @@ async def famileo_edition_captions(
     edition = _edition_or_404(db, closing)
     for pid, ctx in _caption_targets(db, edition, force):
         await _generate_caption_for(pid, ctx)
-    return _famileo_edition_payload(db, closing)
+    return _edition_payload_after_writes(db, closing)
 
 
 # ── Auth (owner login) ───────────────────────────────────

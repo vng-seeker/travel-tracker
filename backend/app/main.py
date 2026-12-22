@@ -354,6 +354,7 @@ def _run_migration():  # noqa: C901
             for col, sql in [
                 ("famileo_post_id", "ALTER TABLE famileo_photos ADD COLUMN famileo_post_id VARCHAR(64)"),
                 ("famileo_published_at", "ALTER TABLE famileo_photos ADD COLUMN famileo_published_at DATETIME"),
+                ("faces_scanned", "ALTER TABLE famileo_photos ADD COLUMN faces_scanned BOOLEAN DEFAULT 0"),
             ]:
                 if col not in fam_cols:
                     conn.execute(text(sql))
@@ -796,9 +797,10 @@ def _edition_faces_list(db: Session, edition: GazetteEdition) -> list[dict]:
 def backfill_edition_faces(db: Session, edition: GazetteEdition) -> int:
     """(Re)run face detection + annuaire auto-matching on an edition's photos, so
     a gazette prepared before that step (or a fresh one) gets named identities to
-    confirm. Idempotent per photo (``detect_and_store_famileo_faces`` skips photos
-    that already have faces). CPU-heavy — call off the event loop. Returns the
-    number of faces stored this pass."""
+    confirm. Idempotent per photo (``detect_and_store_famileo_faces`` skips a
+    photo once it has been scanned, even if that scan found no face; a photo whose
+    scan failed stays re-scannable). CPU-heavy — call off the event loop. Returns
+    the number of faces stored this pass."""
     photos = db.query(FamileoPhoto).filter(FamileoPhoto.edition_id == edition.id).all()
     known = famileo_svc.global_known_people(db)
     total = 0
@@ -1427,9 +1429,37 @@ def _normalize_views(views: list[str] | None) -> str | None:
 
 
 def _build_trip_context(trip: Trip, db: Session) -> TripContext:
-    people = db.query(Person).filter(Person.trip_id == trip.id).all()
+    # People to name in this trip's captions = the trip's own identities
+    # (Person.trip_id) UNION anyone recognised on this trip's photos via a face
+    # (cross-trip/gazette identities auto-matched here). Choix Vincent 2026-12-22.
+    own_ids = {
+        pid for (pid,) in db.query(Person.id).filter(Person.trip_id == trip.id)
+    }
+    person_ids = set(own_ids)
+    # Union in identities recognised on this trip's photos, but only CONFIRMED
+    # (owner-validated) faces — same gate as gazette captions — so a loose 0.4
+    # auto-match never drags a wrong name (nor its PII) into a shared trip.
+    # Join Face→Photo instead of an IN over the trip's photo ids: a big trip has
+    # thousands of photos and that list would blow past SQLite's variable limit.
+    for (pid,) in (
+        db.query(Face.person_id)
+        .join(Photo, Face.photo_id == Photo.id)
+        .filter(Photo.trip_id == trip.id, Face.person_id.isnot(None), Face.confirmed.is_(True))
+        .distinct()
+    ):
+        person_ids.add(pid)
+    people = (
+        db.query(Person).filter(Person.id.in_(person_ids)).order_by(Person.id).all()
+        if person_ids else []
+    )
+    # For an identity pulled in from ANOTHER trip, pass only the name: its free-text
+    # role/description were authored elsewhere and this trip may be shared.
     people_dicts = [
-        {"name": p.name, "role": p.role, "description": p.description}
+        {
+            "name": p.name,
+            "role": p.role if p.id in own_ids else None,
+            "description": p.description if p.id in own_ids else None,
+        }
         for p in people
     ] if people else None
     return TripContext(

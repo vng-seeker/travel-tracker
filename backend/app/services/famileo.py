@@ -219,22 +219,24 @@ def detect_and_store_famileo_faces(db: Session, photo, known_people=None) -> int
     """Detect faces on a gazette photo, store them (``famileo_photo_id``) with
     their embeddings, and auto-match against ``known_people`` (``confirmed=False``
     — a name only reaches a caption once the owner confirms it). Idempotent:
-    no-op if the photo already has faces. Crash-proof: returns 0 on any error.
-    Returns the number of faces stored. ``known_people`` defaults to the global
-    identity set."""
+    no-op if the photo was already scanned (``faces_scanned``), even when that
+    scan found no face. Crash-proof: returns 0 on any error. Returns the number
+    of faces stored. ``known_people`` defaults to the global identity set."""
     from ..models import Face
     from .face_detection import detect_faces, find_matching_person
 
     existing = db.query(Face).filter(Face.famileo_photo_id == photo.id).count()
-    if existing:
+    if photo.faces_scanned or existing:
         return existing
 
     src = Path(settings.famileo_storage_path) / photo.filename
     try:
         detected = detect_faces(str(src))
     except Exception:
+        # A transient failure (model load, I/O) must NOT mark the photo scanned,
+        # or the backfill — whose whole job is recovery — could never retry it.
         logger.warning("Face detection failed for gazette photo %s", photo.id, exc_info=True)
-        detected = []
+        return 0
 
     if known_people is None:
         known_people = global_known_people(db)
@@ -254,6 +256,7 @@ def detect_and_store_famileo_faces(db: Session, photo, known_people=None) -> int
             confidence=fd.get("confidence", 0),
         ))
     photo.face_count = len(detected)
+    photo.faces_scanned = True
     db.flush()
     return len(detected)
 

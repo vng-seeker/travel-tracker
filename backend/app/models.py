@@ -378,6 +378,9 @@ class FamileoPhoto(Base):
     blur_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     is_screenshot: Mapped[bool] = mapped_column(Boolean, default=False)
     face_count: Mapped[int] = mapped_column(Integer, default=0)
+    # True once face detection has run on this photo (even if it found none),
+    # so re-running the backfill skips it instead of re-detecting for nothing.
+    faces_scanned: Mapped[bool] = mapped_column(Boolean, default=False)
     processing_status: Mapped[str] = mapped_column(String(20), default="pending")
 
     edition_id: Mapped[int | None] = mapped_column(
